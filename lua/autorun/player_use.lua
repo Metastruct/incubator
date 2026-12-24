@@ -96,6 +96,28 @@ hook.Add("PreDrawHalos", Tag, function()
 	halo.Add({ halo_target }, Color(255, 32, 32), 2, 2, 1, true, true)
 end)
 
+local function add_use_chat_text(initator, text)
+	-- mirror SERVER_SVN Chat discord_mentions.lua: route through easychat highlight/ping when available
+	local ec_mentions = EasyChat and EasyChat.Mentions
+	if not ec_mentions then
+		chat.AddText(initator, WHITE, text)
+		return
+	end
+
+	local flash_cvar = GetConVar("easychat_mentions_flash_window")
+	if flash_cvar and flash_cvar:GetBool() then
+		system.FlashWindow()
+	end
+
+	local lp = LocalPlayer()
+	local data = { initator, WHITE, ec_mentions:GetColor(), text }
+	if not system.HasFocus() or (lp.IsAFK and lp:IsAFK()) then
+		ec_mentions:AddMissedMention(data)
+	end
+
+	chat.AddText(unpack(data))
+end
+
 local function PlayerUsedByPlayer(initator)
 	local mode = rp_react_to_use_mode:GetInt()
 	local mode_msg = rp_react_to_use_notification:GetInt()
@@ -182,14 +204,14 @@ local function PlayerUsedByPlayer(initator)
 
 		if LocalPlayer():CanSee(initator) then
 			if use_chat then
-				chat.AddText(initator, WHITE, " wants your attention!")
+				add_use_chat_text(initator, " wants your attention!")
 			else
 				Msg"[PlayerUse] " MsgC(initator, WHITE, " wants your attention!\n")
 				notification.AddLegacy(initator:GetName() .. " wants your attention!", NOTIFY_GENERIC, 5)
 			end
 		else
 			if use_chat then
-				chat.AddText(initator, WHITE, " tapped on your shoulder!")
+				add_use_chat_text(initator, " tapped on your shoulder!")
 			else
 				Msg"[PlayerUse] " MsgC(initator, WHITE, " tapped on your shoulder!\n")
 				notification.AddLegacy(initator:GetName() .. " tapped on your shoulder!", NOTIFY_GENERIC, 5)
