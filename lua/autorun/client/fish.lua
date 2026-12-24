@@ -93,11 +93,14 @@ local CFG          = {
 	home_visit_max = 3,
 	-- crowbar-hit sound trigger for the alert
 	sound_alert_dur = 3, -- seconds the sound-triggered alert stays on (resets per hit)
-	-- reflex when scared: burst forward right away while turning to safety
-	startle_speed = 340,
-	startle_turn = 800, -- deg/s
-	startle_min = 0.3,
+	-- reflex when scared: a short twitch forward right away while turning to safety
+	startle_speed = 160,
+	startle_dist_min = 8, -- units covered at that speed, flee_speed after that
+	startle_dist_max = 11,
+	startle_turn = 600, -- deg/s
+	startle_min = 0.3, -- seconds of turning away
 	startle_max = 0.5,
+	flee_speed = 75, -- swimming to the nest after the twitch
 	startle_delay = 0.08, -- random part of the reaction time, seconds
 	startle_wave = 4000, -- units/s, fish further from the danger react later
 	alert_exit_max = 4, -- when the alert clears, each fish lingers 0..this many s
@@ -472,7 +475,7 @@ local function SimulateTick(aq, dt)
 
 			if d > 60 then
 				desX, desY, desZ = (spx - px) / d, (spy - py) / d, (spz - pz) / d
-				target_speed = math.max(b.speed * 1.6, cfg.max_speed * 1.3)
+				target_speed = cfg.flee_speed
 			else
 				-- mill: orbit the nest on a calm ring (tangent heading + radial
 				-- ring correction, all smooth functions of position)
@@ -612,8 +615,10 @@ local function SimulateTick(aq, dt)
 				local up = math.Clamp(uz + math.Clamp(tz - uz, -4 * dt, 4 * dt), -0.6, 0.6)
 				local flat = math.sqrt(1 - up * up)
 				local ahead = ProbeHit(b.probes[1], px, py, pz, ux, uy, uz, probe_len)
-				local top = cfg.max_speed * 1.6
-				local burst = (top + (cfg.startle_speed - top) * left) * (1 - ahead * 0.7)
+				-- fast only for the first few units, the last fast step is a mix
+				local fast = math.min(1, b.startle_dist / (cfg.startle_speed * dt))
+				b.startle_dist = b.startle_dist - fast * cfg.startle_speed * dt
+				local burst = (cfg.flee_speed + (cfg.startle_speed - cfg.flee_speed) * fast) * (1 - ahead * 0.7)
 				vx, vy, vz = math.cos(yaw) * flat * burst, math.sin(yaw) * flat * burst, up * burst
 			end
 		end
@@ -894,6 +899,7 @@ local function ScareFish(aq, pos)
 			local dx, dy, dz = b[1] - pos.x, b[2] - pos.y, b[3] - pos.z
 			b.startle_len = math.Rand(CFG.startle_min, CFG.startle_max)
 			b.startle_t = b.startle_len
+			b.startle_dist = math.Rand(CFG.startle_dist_min, CFG.startle_dist_max)
 			b.startle_wait = math.sqrt(dx * dx + dy * dy + dz * dz) / CFG.startle_wave + math.Rand(0, CFG.startle_delay)
 		end
 	end
@@ -1037,7 +1043,7 @@ SpawnBoids = function(aq, n)
 		b.curious_t = 0
 		b.bored_t = 0
 		b.alert_exit = 0
-		b.startle_t, b.startle_wait, b.startle_len = 0, 0, 1
+		b.startle_t, b.startle_wait, b.startle_len, b.startle_dist = 0, 0, 1, 0
 		b.speed = math.Rand(CFG.min_speed, CFG.max_speed)
 		b.home_t = math.Rand(CFG.home_min, CFG.home_max)
 		b.pf = 0 -- low-passed vertical velocity ratio for pitch
