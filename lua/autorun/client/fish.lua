@@ -2,8 +2,9 @@
 -- 
 -- fish.lua — client-side aquarium fish (prototype)
 -- Purely client side. Fish are ClientsideModel entities steered by a boids
--- flock + soft box-bounds + util.TraceLine obstacle probes (probes are the
--- "expensive" part; you asked for it).
+-- flock + soft box-bounds + util.TraceLine obstacle probes. Simulated at a fixed
+-- rate (CFG.step) and interpolated every frame. The probes are the expensive
+-- part, so each fish does one per step and remembers the surfaces it found.
 --
 -- Commands:
 --   aquarium_spawn [n]   spawn/replace the school (default 12)
@@ -64,14 +65,16 @@ local CFG          = {
 	coh_w = 0.8, -- looser school so individuals don't all slosh together
 	wall_margin = 24,
 	wall_w = 150,
-	probe_len = 48,  -- halved
+	probe_len = 48,  -- longest look-ahead, shorter when slow (see probe_time)
+	probe_min = 14,
+	probe_time = 0.6, -- seconds of look-ahead at the current speed
 	probe_angle = 0.55, -- rad, side probe spread
 	probe_w = 300,
 	bob_amp = 1.6,
 	bob_freq = 3.2,
 	bank_roll = 0.5,
 	max_roll = 45,
-	step = 1 / 30,
+	step = 1 / 20,
 	-- behavior variety (per-fish state machine)
 	rest_chance = 0.35,
 	dart_chance = 0.25,
@@ -110,6 +113,7 @@ local in_lobby     = false -- last known "lobby" trigger state (from lua_trigger
 local presence_t   = 0 -- 0.2s accumulator for the proximity respawn poll (see Think)
 -- Reused trace buffers (zero-alloc pattern)
 local trace_res    = {}
+local probe_dirs   = {} -- 3 directions, flat
 local tmppos       = Vector()
 local tmpvel       = Vector()
 local tmpang       = Angle()
@@ -118,6 +122,8 @@ local setang       = Angle() -- reused for ent:SetAngles
 -- Boid storage (flat, zero-alloc):
 --   [1..3] pos        [4..6] pitch,yaw,roll   [7..9] vel
 --   [10] model index  [11] ClientsideModel entity
+--   [12..14] previous pos  [15..17] previous pitch,yaw,roll (for interpolation)
+--   [18] bob offset  [19] previous bob offset
 local BOID         = {}
 BOID.__index       = BOID
 
@@ -151,6 +157,12 @@ local function NewBoid(modelIdx)
 	b[4], b[5], b[6] = 0, 0, 0
 	b[7], b[8], b[9] = 0, 0, 0
 	b[10] = modelIdx
+	b[12], b[13], b[14] = 0, 0, 0
+	b[15], b[16], b[17] = 0, 0, 0
+	b[18], b[19] = 0, 0
+	b.bob_a = 0
+	b.probe_i = math.random(0, 2) -- which direction to trace next, staggered
+	b.probes = { {}, {}, {} } -- last surface seen: ahead, right, left
 	local ent = ClientsideModel(model.mdl)
 
 	if IsValid(ent) then
@@ -179,13 +191,24 @@ local function Norm(x, y, z)
 	return x / l, y / l, z / l, l
 end
 
+-- How much a remembered surface is in the way: 0 = not at all, 1 = touching it.
+-- The surface is treated as a plane, so this stays smooth between the traces.
+local function ProbeHit(pr, px, py, pz, dx, dy, dz, len)
+	if not pr.hit then return 0 end
+	local toward = dx * pr.x + dy * pr.y + dz * pr.z
+	if toward > -0.05 then return 0 end
+	local dist = (pr.d - (px * pr.x + py * pr.y + pz * pr.z)) / toward
+	if dist >= len then return 0 end
+
+	return 1 - math.max(dist, 0) / len
+end
+
 -- One fixed-step simulation pass for the whole school.
 local function SimulateTick(aq, dt)
 	local boids = aq.boids
 	local n = #boids
 	local cfg = CFG
 	local mins, maxs = aq.mins, aq.maxs
-	local time = CurTime()
 	local sep_r = cfg.sep_r
 	local sep_r2 = sep_r * sep_r
 	local nbr_r = cfg.neighbor_r
@@ -204,6 +227,9 @@ local function SimulateTick(aq, dt)
 		local b = boids[i]
 		local px, py, pz = b[1], b[2], b[3]
 		local vx, vy, vz = b[7], b[8], b[9]
+		b[12], b[13], b[14] = px, py, pz
+		b[15], b[16], b[17] = b[4], b[5], b[6]
+		b[19] = b[18]
 
 		-- per-fish alert state: after the aquarium alert clears, each fish
 		-- lingers at its nesting spot 0..alert_exit_max seconds (staggered)
@@ -315,54 +341,46 @@ local function SimulateTick(aq, dt)
 		local ux, uy, uz = vx / spd, vy / spd, vz / spd
 		local rlx, rly, rlz = Norm(uy, -ux, 0) -- right = cross( fwd, worldUp )
 		-- --- obstacle probes (util.TraceLine, reused buffers) --------------
-		local ox, oy, oz = 0, 0, 0
-		local nxn, nyn, nzn = 0, 0, 0
+		-- slow fish look less far ahead. Otherwise the ones hovering at a nest
+		-- keep getting pushed around by walls they aren't going to reach
+		local probe_len = math.Clamp(spd * cfg.probe_time, cfg.probe_min, cfg.probe_len)
+		local dirs = probe_dirs
+		dirs[1], dirs[2], dirs[3] = ux, uy, uz
+		dirs[4], dirs[5], dirs[6] = ux * ca + rlx * sa, uy * ca + rly * sa, uz * ca + rlz * sa
+		dirs[7], dirs[8], dirs[9] = ux * ca - rlx * sa, uy * ca - rly * sa, uz * ca - rlz * sa
+
+		-- trace one of the three directions per step, always the full length so
+		-- that the result is still good when the fish speeds up
+		local pi = b.probe_i
+		b.probe_i = (pi + 1) % 3
+		local pr = b.probes[pi + 1]
+		local di = pi * 3
 		p0.x, p0.y, p0.z = px, py, pz
-		tr.start = p0
-		local probe_len = cfg.probe_len
-		p1.x, p1.y, p1.z = px + ux * probe_len, py + uy * probe_len, pz + uz * probe_len
-		tr.endpos = p1
+		p1.x, p1.y, p1.z = px + dirs[di + 1] * cfg.probe_len, py + dirs[di + 2] * cfg.probe_len, pz + dirs[di + 3] * cfg.probe_len
 		util.TraceLine(tr)
+		pr.hit = trace_res.Hit and not trace_res.StartSolid
 
-		if trace_res.Hit then
-			local t = (probe_len - trace_res.Fraction * probe_len) / probe_len
-			ox = ox + trace_res.HitNormal.x * t * cfg.probe_w
-			oy = oy + trace_res.HitNormal.y * t * cfg.probe_w
-			oz = oz + trace_res.HitNormal.z * t * cfg.probe_w
-			nxn = nxn + trace_res.HitNormal.x * t
-			nyn = nyn + trace_res.HitNormal.y * t
-			nzn = nzn + trace_res.HitNormal.z * t
+		if pr.hit then
+			local nrm, hp = trace_res.HitNormal, trace_res.HitPos
+			pr.x, pr.y, pr.z = nrm.x, nrm.y, nrm.z
+			pr.d = hp.x * nrm.x + hp.y * nrm.y + hp.z * nrm.z
 		end
 
-		local sdx, sdy, sdz = ux * ca + rlx * sa, uy * ca + rly * sa, uz * ca + rlz * sa
-		p1.x, p1.y, p1.z = px + sdx * probe_len, py + sdy * probe_len, pz + sdz * probe_len
-		tr.endpos = p1
-		util.TraceLine(tr)
+		local nxn, nyn, nzn = 0, 0, 0
 
-		if trace_res.Hit then
-			local t = (probe_len - trace_res.Fraction * probe_len) / probe_len
-			ox = ox + trace_res.HitNormal.x * t * cfg.probe_w
-			oy = oy + trace_res.HitNormal.y * t * cfg.probe_w
-			oz = oz + trace_res.HitNormal.z * t * cfg.probe_w
-			nxn = nxn + trace_res.HitNormal.x * t
-			nyn = nyn + trace_res.HitNormal.y * t
-			nzn = nzn + trace_res.HitNormal.z * t
+		for k = 1, 3 do
+			pr = b.probes[k]
+			di = k * 3
+			local t = ProbeHit(pr, px, py, pz, dirs[di - 2], dirs[di - 1], dirs[di], probe_len)
+
+			if t > 0 then
+				nxn = nxn + pr.x * t
+				nyn = nyn + pr.y * t
+				nzn = nzn + pr.z * t
+			end
 		end
 
-		local sdx2, sdy2, sdz2 = ux * ca - rlx * sa, uy * ca - rly * sa, uz * ca - rlz * sa
-		p1.x, p1.y, p1.z = px + sdx2 * probe_len, py + sdy2 * probe_len, pz + sdz2 * probe_len
-		tr.endpos = p1
-		util.TraceLine(tr)
-
-		if trace_res.Hit then
-			local t = (probe_len - trace_res.Fraction * probe_len) / probe_len
-			ox = ox + trace_res.HitNormal.x * t * cfg.probe_w
-			oy = oy + trace_res.HitNormal.y * t * cfg.probe_w
-			oz = oz + trace_res.HitNormal.z * t * cfg.probe_w
-			nxn = nxn + trace_res.HitNormal.x * t
-			nyn = nyn + trace_res.HitNormal.y * t
-			nzn = nzn + trace_res.HitNormal.z * t
-		end
+		local ox, oy, oz = nxn * cfg.probe_w, nyn * cfg.probe_w, nzn * cfg.probe_w
 
 		-- --- soft box bounds ----------------------------------------------
 		local bx, by, bz = 0, 0, 0
@@ -646,25 +664,47 @@ local function SimulateTick(aq, dt)
 		b.rf = b.rf + (rollT - b.rf) * (1 - math.exp(-dt * 3))
 		local nr = math.Approach(b[6], b.rf, 260 * dt)
 		b[4], b[5], b[6] = np, ny, nr
+		-- the bob is integrated and eased, so changing the behavior doesn't make it jump
+		local bobMult = alerting and 0 or (b.mode == "rest" and 2.2 or 1)
+		local bobFreq = cfg.bob_freq * (b.mode == "rest" and 0.6 or 1)
+		b.phase = (b.phase + bobFreq * dt) % (math.pi * 2)
+		b.bob_a = b.bob_a + (cfg.bob_amp * bobMult * math.min(1, nspd / 35) - b.bob_a) * (1 - math.exp(-dt * 3))
+		b[18] = math.sin(b.phase) * b.bob_a
+	end
+end
+
+-- Move the models to between the last two simulation steps, f = 0..1
+local function DrawTick(aq, f)
+	for _, b in ipairs(aq.boids) do
 		local ent = b[11]
 
 		if IsValid(ent) then
-			local bobMult = alerting and 0 or (b.mode == "rest" and 2.2 or 1)
-			local bobFreq = cfg.bob_freq * (b.mode == "rest" and 0.6 or 1)
-			local bob = math.sin(time * bobFreq + b.phase) * cfg.bob_amp * bobMult * math.min(1, nspd / 35)
-			setpos.x, setpos.y, setpos.z = px, py, pz + bob
+			setpos.x = b[12] + (b[1] - b[12]) * f
+			setpos.y = b[13] + (b[2] - b[13]) * f
+			setpos.z = b[14] + (b[3] - b[14]) * f + b[19] + (b[18] - b[19]) * f
 			ent:SetPos(setpos)
-			setang.p, setang.y, setang.r = np, ny, nr
+			-- the simulation doesn't wrap these, so a plain lerp is fine
+			setang.p = b[15] + (b[4] - b[15]) * f
+			setang.y = b[16] + (b[5] - b[16]) * f
+			setang.r = b[17] + (b[6] - b[17]) * f
 			ent:SetAngles(setang)
 		end
 	end
 end
 
+-- false when the whole tank is behind the player
+local function InFront(aq, eye, fwd)
+	local c, e = aq.center, aq.extents
+
+	return (c.x - eye.x) * fwd.x + (c.y - eye.y) * fwd.y + (c.z - eye.z) * fwd.z
+		+ e.x * math.abs(fwd.x) + e.y * math.abs(fwd.y) + e.z * math.abs(fwd.z) > 0
+end
+
 local function MakeTrace(aq)
+	-- no filter: traces don't hit the fish, they are ClientsideModels
 	return {
-		start = Vector(),
-		endpos = Vector(),
-		filter = function(ent) return not aq.fishSet[ent] end,
+		start = aq.p0,
+		endpos = aq.p1,
 		mask = MASK_SHOT,
 		output = trace_res
 	}
@@ -680,8 +720,6 @@ local function RemoveAquariumBoids(aq)
 			e:Remove()
 		end
 
-		aq.fishSet[e] = nil
-
 		if reg then
 			for i = #reg, 1, -1 do
 				if reg[i] == e then
@@ -694,7 +732,6 @@ local function RemoveAquariumBoids(aq)
 	end
 
 	aq.boids = {}
-	aq.fishSet = {}
 	aq.live = false
 end
 
@@ -783,6 +820,10 @@ local function RegisterThink()
 
 				if steps == 6 then
 					aq.acc = 0
+				end
+
+				if steps > 0 or InFront(aq, lp:EyePos(), lp:EyeAngles():Forward()) then
+					DrawTick(aq, aq.acc / step)
 				end
 
 				aq.lastSim = now
@@ -945,6 +986,8 @@ SpawnBoids = function(aq, n)
 		b[8] = math.sin(math.rad(yaw)) * spd
 		b[9] = 0
 		b[4], b[5], b[6] = 0, yaw, 0
+		b[12], b[13], b[14] = px, py, pz
+		b[15], b[16], b[17] = 0, yaw, 0
 		local ent = b[11]
 
 		if not IsValid(ent) then
@@ -969,7 +1012,6 @@ SpawnBoids = function(aq, n)
 			setang.p, setang.y, setang.r = 0, yaw + MODELS[modelIdx].yaw_offset, 0
 			ent:SetAngles(setang)
 			table.insert(aq.boids, b)
-			aq.fishSet[ent] = true
 		end
 	end
 
@@ -999,7 +1041,7 @@ SpawnAquarium = function(n)
 			mins = lo,
 			maxs = hi,
 			center = (lo + hi) * 0.5,
-			fishSet = {},
+			extents = (hi - lo) * 0.5,
 			p0 = Vector(),
 			p1 = Vector(),
 			nesting = nesting,
@@ -1157,3 +1199,9 @@ concommand.Add("aquarium_reload", function()
 end)
 
 RegisterThink()
+
+-- lua refresh while there are fish: replace them, or they would stay frozen
+if _G.aquarium_ents then
+	in_lobby = true
+	SpawnAquarium(CFG.n_boids)
+end
