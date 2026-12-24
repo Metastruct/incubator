@@ -100,6 +100,8 @@ local CFG          = {
 	startle_turn = 600, -- deg/s
 	startle_min = 0.3, -- seconds of turning away
 	startle_max = 0.5,
+	scare_range = 140, -- fish further than this from the hit don't care
+	nest_avoid = 180, -- nests closer than this to the hit or the player aren't safe
 	flee_speed = 75, -- swimming to the nest after the twitch
 	startle_delay = 0.08, -- random part of the reaction time, seconds
 	startle_wave = 4000, -- units/s, fish further from the danger react later
@@ -244,9 +246,9 @@ local function SimulateTick(aq, dt)
 		-- per-fish alert state: after the aquarium alert clears, each fish
 		-- lingers at its nesting spot 0..alert_exit_max seconds (staggered)
 		-- before returning to normal, so they never all leave at once
-		local alerting = aq.alert
+		local alerting = b.scared
 
-		if not aq.alert and (b.alert_exit or 0) > 0 then
+		if not b.scared and (b.alert_exit or 0) > 0 then
 			b.alert_exit = b.alert_exit - dt
 
 			if b.alert_exit > 0 then
@@ -455,22 +457,11 @@ local function SimulateTick(aq, dt)
 		local target_speed
 
 		if alerting then
-			-- seek the nearest nesting spot; hover around it once there
-			local bd, spx, spy, spz = 1e30, 0, 0, 0
-
-			for j = 1, #aq.nesting do
-				local sp = aq.nesting[j].pos
-				local dx, dy, dz = sp.x - px, sp.y - py, sp.z - pz
-				local d2 = dx * dx + dy * dy + dz * dz
-
-				if d2 < bd then
-					bd = d2
-					spx, spy, spz = sp.x, sp.y, sp.z
-				end
-			end
-
-			spz = math.max(spz, mins.z + 15) -- hover above the floor, never dive at the nest
-			local d = math.sqrt(bd)
+			-- seek the nest picked by PickNest; hover around it once there
+			local sp = b.nest or aq.center
+			local spx, spy = sp.x, sp.y
+			local spz = math.max(sp.z, mins.z + 15) -- hover above the floor, never dive at the nest
+			local d = math.sqrt((sp.x - px) ^ 2 + (sp.y - py) ^ 2 + (sp.z - pz) ^ 2)
 			b.mill = d <= 60
 
 			if d > 60 then
@@ -790,6 +781,15 @@ end
 local SpawnBoids
 local SpawnAquarium
 
+local function CalmFish(aq)
+	for _, b in ipairs(aq.boids) do
+		if b.scared then
+			b.scared = false
+			b.alert_exit = math.Rand(0, CFG.alert_exit_max)
+		end
+	end
+end
+
 local function RegisterThink()
 	if think_hooked then return end
 	think_hooked = true
@@ -846,9 +846,7 @@ local function RegisterThink()
 
 				-- stagger the return: each fish lingers 0..alert_exit_max
 				-- seconds at its nesting spot before leaving
-				for _, b in ipairs(aq.boids) do
-					b.alert_exit = math.Rand(0, CFG.alert_exit_max)
-				end
+				CalmFish(aq)
 			end
 
 			-- idle cleanup: not simulated for a while -> drop the ClientsideModels
@@ -884,27 +882,92 @@ local function RegisterThink()
 	end)
 end
 
--- pos: where the danger is
-local function ScareFish(aq, pos)
-	aq.alert = true
-	aq.danger.x, aq.danger.y, aq.danger.z = pos.x, pos.y, pos.z
+-- The nearest nest that is away from the danger. ply: position of whoever caused
+-- it, or nil. Without any safe nest, the one furthest from the danger.
+local function PickNest(aq, b, pos, ply)
+	local best, bestCost, far, farDist
+	local ax, ay = b[1] - pos.x, b[2] - pos.y
 
-	for _, b in ipairs(aq.boids) do
-		b.curious_t = 0
-		b.bored_t = 0
-		b.alert_exit = 0 -- cancel any pending staggered exit
+	for _, nest in ipairs(aq.nesting) do
+		local sp = nest.pos
+		local safe = sp:Distance(pos)
 
-		-- don't restart a burst that is still going
-		if b.startle_t <= 0 then
-			local dx, dy, dz = b[1] - pos.x, b[2] - pos.y, b[3] - pos.z
-			b.startle_len = math.Rand(CFG.startle_min, CFG.startle_max)
-			b.startle_t = b.startle_len
-			b.startle_dist = math.Rand(CFG.startle_dist_min, CFG.startle_dist_max)
-			b.startle_wait = math.sqrt(dx * dx + dy * dy + dz * dz) / CFG.startle_wave + math.Rand(0, CFG.startle_delay)
+		if ply then
+			safe = math.min(safe, sp:Distance(ply))
+		end
+
+		if not farDist or safe > farDist then
+			far, farDist = sp, safe
+		end
+
+		if safe >= CFG.nest_avoid then
+			local dx, dy, dz = sp.x - b[1], sp.y - b[2], sp.z - b[3]
+			local cost = math.sqrt(dx * dx + dy * dy + dz * dz)
+
+			-- rather swim further than past the danger
+			if dx * ax + dy * ay < 0 then
+				cost = cost + 300
+			end
+
+			if not bestCost or cost < bestCost then
+				best, bestCost = sp, cost
+			end
 		end
 	end
 
-	aq.acc = math.max(aq.acc, CFG.step) -- react on this frame instead of the next step
+	return best or far
+end
+
+-- pos: where the danger is, ply: see PickNest. Only fish within range of pos are
+-- scared, returns false when there were none.
+local function ScareFish(aq, pos, ply, range)
+	local any = false
+
+	for _, b in ipairs(aq.boids) do
+		local dx, dy, dz = b[1] - pos.x, b[2] - pos.y, b[3] - pos.z
+		local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+
+		if dist <= range then
+			any = true
+			b.scared = true
+			b.nest = PickNest(aq, b, pos, ply)
+			b.curious_t = 0
+			b.bored_t = 0
+			b.alert_exit = 0 -- cancel any pending staggered exit
+
+			-- don't restart a burst that is still going
+			if b.startle_t <= 0 then
+				b.startle_len = math.Rand(CFG.startle_min, CFG.startle_max)
+				b.startle_t = b.startle_len
+				b.startle_dist = math.Rand(CFG.startle_dist_min, CFG.startle_dist_max)
+				b.startle_wait = dist / CFG.startle_wave + math.Rand(0, CFG.startle_delay)
+			end
+		end
+	end
+
+	if any then
+		aq.alert = true
+		aq.danger.x, aq.danger.y, aq.danger.z = pos.x, pos.y, pos.z
+		aq.acc = math.max(aq.acc, CFG.step) -- react on this frame instead of the next step
+	end
+
+	return any
+end
+
+-- The sound doesn't tell who hit the glass, so take the closest player
+local function PlayerNear(pos)
+	local best, bestDist = nil, CFG.scare_range * CFG.scare_range
+
+	for _, ply in ipairs(player.GetAll()) do
+		local eye = ply:EyePos()
+		local dist = eye:DistToSqr(pos)
+
+		if ply:Alive() and not ply:IsDormant() and dist < bestDist then
+			best, bestDist = eye, dist
+		end
+	end
+
+	return best
 end
 
 local function RegisterSound()
@@ -918,22 +981,13 @@ local function RegisterSound()
 		local pos = data.Pos
 		if not pos then return end
 
+		local ply = PlayerNear(pos)
+
 		for _, aq in ipairs(aquariums) do
-			-- cheap early-out: within 1000u of the center before the specific check
-			if pos:DistToSqr(aq.center) > 1000 * 1000 then
-				goto next_aq
+			if ScareFish(aq, pos, ply, CFG.scare_range) then
+				aq.alert_from_sound = true
+				aq.alert_sound_t = CurTime() -- every hit resets the 3s window
 			end
-
-			-- specific: within 500u of center, mins, or maxs
-			if pos:DistToSqr(aq.center) > 500 * 500 and pos:DistToSqr(aq.mins) > 500 * 500 and pos:DistToSqr(aq.maxs) > 500 * 500 then
-				goto next_aq
-			end
-
-			ScareFish(aq, pos)
-			aq.alert_from_sound = true
-			aq.alert_sound_t = CurTime() -- every hit resets the 3s window
-
-			::next_aq::
 		end
 	end)
 end
@@ -1205,12 +1259,11 @@ concommand.Add("aquarium_alert", function(_, _, args)
 		aq.alert_sound_t = 0
 
 		if aq.alert then
-			ScareFish(aq, LocalPlayer():EyePos())
+			local eye = LocalPlayer():EyePos()
+			ScareFish(aq, eye, eye, math.huge)
 		else
 			-- same stagger as the sound alert clearing
-			for _, b in ipairs(aq.boids) do
-				b.alert_exit = math.Rand(0, CFG.alert_exit_max)
-			end
+			CalmFish(aq)
 		end
 	end
 
