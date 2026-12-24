@@ -93,6 +93,13 @@ local CFG          = {
 	home_visit_max = 3,
 	-- crowbar-hit sound trigger for the alert
 	sound_alert_dur = 3, -- seconds the sound-triggered alert stays on (resets per hit)
+	-- reflex when scared: burst forward right away while turning to safety
+	startle_speed = 340,
+	startle_turn = 800, -- deg/s
+	startle_min = 0.3,
+	startle_max = 0.5,
+	startle_delay = 0.08, -- random part of the reaction time, seconds
+	startle_wave = 4000, -- units/s, fish further from the danger react later
 	alert_exit_max = 4, -- when the alert clears, each fish lingers 0..this many s
 	idle_remove = 10, -- seconds without simulation before ClientsideModels are removed
 	presence_range = 1500, -- how close the player must be to a tank to respawn/simulate it
@@ -575,9 +582,47 @@ local function SimulateTick(aq, dt)
 			end
 		end
 
+		-- --- startle reflex: overrides the steering above, no acceleration limit
+		local startled = false
+
+		if b.startle_t > 0 then
+			local begin = b.startle_wait > 0
+			b.startle_wait = b.startle_wait - dt
+
+			if b.startle_wait <= 0 then
+				startled = true
+
+				if begin then
+					b.probe_i = 0 -- look ahead first
+				end
+
+				-- away from the danger at first, then more and more to the nest
+				local left = b.startle_t / b.startle_len
+				b.startle_t = b.startle_t - dt
+				local awx, awy, awz = Norm(px - aq.danger.x, py - aq.danger.y, (pz - aq.danger.z) * 0.3)
+				local nex, ney, nez = Norm(desX, desY, desZ)
+				local tx, ty, tz = awx * left + nex * (1 - left), awy * left + ney * (1 - left), awz * left + nez * (1 - left)
+				-- and around whatever is in the way
+				tx, ty, tz = tx + nxn * 1.5 + bx / cfg.wall_w, ty + nyn * 1.5 + by / cfg.wall_w, tz + nzn * 1.5 + bz / cfg.wall_w
+				tx, ty, tz = Norm(tx, ty, tz)
+				local maxStep = cfg.startle_turn * dt
+				local yaw = math.deg(math.atan2(uy, ux))
+				local diff = math.AngleDifference(math.deg(math.atan2(ty, tx)), yaw)
+				yaw = math.rad(yaw + math.Clamp(diff, -maxStep, maxStep))
+				local up = math.Clamp(uz + math.Clamp(tz - uz, -4 * dt, 4 * dt), -0.6, 0.6)
+				local flat = math.sqrt(1 - up * up)
+				local ahead = ProbeHit(b.probes[1], px, py, pz, ux, uy, uz, probe_len)
+				local top = cfg.max_speed * 1.6
+				local burst = (top + (cfg.startle_speed - top) * left) * (1 - ahead * 0.7)
+				vx, vy, vz = math.cos(yaw) * flat * burst, math.sin(yaw) * flat * burst, up * burst
+			end
+		end
+
 		local lim_min, lim_max
 
-		if alerting then
+		if startled then
+			lim_min, lim_max = 4, cfg.startle_speed
+		elseif alerting then
 			lim_min, lim_max = 4, cfg.max_speed * 1.6 -- allow both the dash and the calm mill
 		elseif b.mode == "home" then
 			lim_min, lim_max = 4, cfg.max_speed -- calm seek + slow orbit at the safe spot
@@ -655,7 +700,7 @@ local function SimulateTick(aq, dt)
 		local yawT = math.deg(math.atan2(vy, vx)) + model.yaw_offset
 		b.pf = b.pf + (math.Clamp(vz / nspd, -1, 1) - b.pf) * (1 - math.exp(-dt * 3))
 		local pitchT = -math.deg(math.asin(b.pf))
-		local turnMul = alerting and (b.mill and 0.4 or 1.4) or
+		local turnMul = startled and 3 or alerting and (b.mill and 0.4 or 1.4) or
 		(b.mode == "dart" and 1.6 or (b.mode == "rest" and 0.5 or 1))
 		local maxTurn = cfg.turn_rate * dt * turnMul
 		local ny = b[5] + math.Clamp(math.AngleDifference(yawT, b[5]), -maxTurn, maxTurn)
@@ -834,6 +879,28 @@ local function RegisterThink()
 	end)
 end
 
+-- pos: where the danger is
+local function ScareFish(aq, pos)
+	aq.alert = true
+	aq.danger.x, aq.danger.y, aq.danger.z = pos.x, pos.y, pos.z
+
+	for _, b in ipairs(aq.boids) do
+		b.curious_t = 0
+		b.bored_t = 0
+		b.alert_exit = 0 -- cancel any pending staggered exit
+
+		-- don't restart a burst that is still going
+		if b.startle_t <= 0 then
+			local dx, dy, dz = b[1] - pos.x, b[2] - pos.y, b[3] - pos.z
+			b.startle_len = math.Rand(CFG.startle_min, CFG.startle_max)
+			b.startle_t = b.startle_len
+			b.startle_wait = math.sqrt(dx * dx + dy * dy + dz * dz) / CFG.startle_wave + math.Rand(0, CFG.startle_delay)
+		end
+	end
+
+	aq.acc = math.max(aq.acc, CFG.step) -- react on this frame instead of the next step
+end
+
 local function RegisterSound()
 	if sound_hooked then return end
 	sound_hooked = true
@@ -856,15 +923,9 @@ local function RegisterSound()
 				goto next_aq
 			end
 
-			aq.alert = true
+			ScareFish(aq, pos)
 			aq.alert_from_sound = true
 			aq.alert_sound_t = CurTime() -- every hit resets the 3s window
-
-			for _, b in ipairs(aq.boids) do
-				b.curious_t = 0
-				b.bored_t = 0
-				b.alert_exit = 0 -- cancel any pending staggered exit
-			end
 
 			::next_aq::
 		end
@@ -976,6 +1037,7 @@ SpawnBoids = function(aq, n)
 		b.curious_t = 0
 		b.bored_t = 0
 		b.alert_exit = 0
+		b.startle_t, b.startle_wait, b.startle_len = 0, 0, 1
 		b.speed = math.Rand(CFG.min_speed, CFG.max_speed)
 		b.home_t = math.Rand(CFG.home_min, CFG.home_max)
 		b.pf = 0 -- low-passed vertical velocity ratio for pitch
@@ -1047,6 +1109,7 @@ SpawnAquarium = function(n)
 			nesting = nesting,
 			acc = 0,
 			alert = false,
+			danger = Vector(),
 			alert_from_sound = false,
 			alert_sound_t = 0,
 			live = false,
@@ -1136,11 +1199,7 @@ concommand.Add("aquarium_alert", function(_, _, args)
 		aq.alert_sound_t = 0
 
 		if aq.alert then
-			for _, b in ipairs(aq.boids) do
-				b.curious_t = 0
-				b.bored_t = 0
-				b.alert_exit = 0
-			end
+			ScareFish(aq, LocalPlayer():EyePos())
 		else
 			-- same stagger as the sound alert clearing
 			for _, b in ipairs(aq.boids) do
