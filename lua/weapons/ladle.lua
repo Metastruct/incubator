@@ -253,6 +253,10 @@ if SERVER then
             ent:Extinguish()
         end
 
+        if ent.OnWatered then
+            ent:OnWatered(attacker)
+        end
+
         if not ent:IsPlayer() or not ent:Alive() or util.NetworkStringToID("weapon_squirtbottle") == 0 then return end
         -- it also slows down and prevents attacking, so not from just anybody
         if ent ~= attacker and not attacker:IsAdmin() and not (ent.IsFriend and ent:IsFriend(attacker)) then return end
@@ -275,6 +279,11 @@ if SERVER then
         end
 
         for _, ent in ipairs(ents.FindInSphere(tr.HitPos, 40)) do
+            -- splashed
+            if ent.OnWatered and ent ~= tr.Entity then
+                MakeWet(ent, owner)
+            end
+
             if hook.Run("ExtinguisherDoExtinguish", ent) == true then continue end
 
             if ent:GetClass() == "env_fire" then
