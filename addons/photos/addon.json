@@ -1,0 +1,11 @@
+{
+	"title" : "Photos",
+	"type" : "tool",
+	"tags" : [ "fun", "build" ],
+	"ignore" : [
+		"*.psd",
+		"*.vcproj",
+		"*.git*",
+		"*.bat"
+	]
+}
