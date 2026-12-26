@@ -43,14 +43,24 @@ local states = {} -- by name: false while loading, true, or the reason why not
 local retry = {}
 
 local function GetPath(name)
+	if not photos.GetOwner(name) then return CACHE .. "link_" .. util.SHA256(name):sub(1, 32) .. ".jpg" end
+
 	return CACHE .. name:gsub("/", "_")
 end
 
 -- Calls back with the data, or nil and why
 function photos.Fetch(name, callback)
-	if not photos.GetOwner(name) then return callback(nil, "wrong name") end
+	local link = not photos.GetOwner(name)
+	if link and not photos.IsLink(name) then return callback(nil, "This site is not on the whitelist") end
 	local data = file.Read(GetPath(name), "DATA")
 	if data and #data > 0 then return callback(data) end
+
+	if link then
+		return photos.FetchLink(name, function(jpeg, why)
+			if jpeg then file.Write(GetPath(name), jpeg) end
+			callback(jpeg, why)
+		end)
+	end
 
 	http.Fetch(photos.URL .. name, function(body, _, _, code)
 		if code ~= 200 then return callback(nil, code == 404 and "This photo was deleted" or "The photo server answered " .. code) end
@@ -60,9 +70,13 @@ function photos.Fetch(name, callback)
 	end, function() callback(nil, "Could not download") end)
 end
 
+function photos.GetLink(name)
+	return photos.GetOwner(name) and photos.URL .. name or name
+end
+
 -- For the browser, from the disk if it is there
 function photos.GetURL(name)
-	return file.Exists(GetPath(name), "DATA") and "asset://garrysmod/data/" .. GetPath(name) or photos.URL .. name
+	return file.Exists(GetPath(name), "DATA") and "asset://garrysmod/data/" .. GetPath(name) or photos.GetLink(name)
 end
 
 function photos.Forget(name, deleted)
@@ -181,7 +195,7 @@ function photos.IsShown(ent)
 
 	if (ent.next_blocked or 0) < time then
 		ent.next_blocked = time + 2
-		local author = player.GetByAccountID(photos.GetOwner(ent:GetFile()) or 0)
+		local author = player.GetByAccountID(ent:GetAccount())
 		ent.photo_blocked = IsValid(author) and author ~= LocalPlayer() and author:GetFriendStatus() == "blocked"
 	end
 
@@ -195,7 +209,8 @@ local function StartFetch(name)
 		states[name] = data and true or why
 
 		if why then
-			retry[name] = RealTime() + 30
+			-- other sites could take it badly
+			retry[name] = RealTime() + (photos.GetOwner(name) and 30 or 300)
 		end
 	end)
 end

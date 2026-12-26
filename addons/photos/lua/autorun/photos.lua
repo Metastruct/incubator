@@ -3,6 +3,7 @@ AddCSLuaFile()
 -- Photos: share screenshots from the camera and spawn them in the world.
 --
 -- photos/cl_textures.lua   downloads, and the few textures all photos share
+-- photos/cl_links.lua      pictures from other sites
 -- photos/cl_share.lua      the window for choosing, uploading, looking and saving
 -- photos/cl_p2p.lua        experimental, sends a photo straight to friends, off by default
 -- entities/sent_photo.lua  the photo in the world
@@ -29,13 +30,35 @@ function photos.GetOwner(name)
 	return hash and #hash == 32 and #account <= 10 and tonumber(account) or nil
 end
 
+-- Instead of such a name it can also be a picture on another site
+function photos.CleanLink(url)
+	url = url:Trim()
+	if not url:find("^%w+://") then url = "https://" .. url end
+
+	return gurl and gurl.make_downloadable(url) or url
+end
+
+function photos.IsLink(url)
+	return #url <= 400 and url:find("^https?://[%w%.%-]+/[%w!#%$%%&%(%)%*%+,%-%./:;=%?@%[%]_~]+$") ~= nil and gurl ~= nil and gurl.check_url(url) == true
+end
+
 function photos.CanEdit(ent, ply)
-	return ply:IsAdmin() or photos.GetOwner(ent:GetFile()) == ply:AccountID() or SERVER and ent.photo_owner == ply
+	local account = ply:AccountID()
+
+	return ply:IsAdmin() or photos.GetOwner(ent:GetFile()) == account or ent:GetSpawner() == account or SERVER and ent.photo_owner == ply
+end
+
+-- From our server, not only out of the world
+function photos.CanDelete(name, ply)
+	local owner = photos.GetOwner(name)
+
+	return owner ~= nil and (ply:IsAdmin() or owner == ply:AccountID())
 end
 
 if CLIENT then
 	photos.jpeg = include("photos/jpeg.lua")
 	include("photos/cl_textures.lua")
+	include("photos/cl_links.lua")
 	include("photos/cl_share.lua")
 	include("photos/cl_p2p.lua")
 
@@ -44,6 +67,7 @@ end
 
 AddCSLuaFile("photos/jpeg.lua")
 AddCSLuaFile("photos/cl_textures.lua")
+AddCSLuaFile("photos/cl_links.lua")
 AddCSLuaFile("photos/cl_share.lua")
 AddCSLuaFile("photos/cl_p2p.lua")
 util.AddNetworkString("photos")
@@ -131,32 +155,54 @@ local function FindPlace(ply, w, h)
 	return pos, Angle(0, ply:EyeAngles().y + 180, 0)
 end
 
-function photos.Spawn(ply, name, w, h, time)
-	local ok, reason = CanSpawn(ply)
+-- Not in the world yet. ply can be nil, for saves.
+local function Create(ply, name, aspect, size, author, time)
+	if IsValid(ply) then
+		local ok, reason = CanSpawn(ply)
 
-	if not ok then
-		if reason then ply:ChatPrint(reason) end
+		if not ok then
+			-- a dupe can have many
+			if reason and Take(ply, "reason", 1, 0.5) then ply:ChatPrint(reason) end
 
-		return
+			return
+		end
 	end
 
 	local ent = ents.Create("sent_photo")
 	if not IsValid(ent) then return end
-	local aspect = math.Clamp(w / h, 0.4, 2.5)
-	local size = photos.SIZES[2][2]
 	ent:SetFile(name)
-	ent:SetAspect(aspect)
+	ent:SetAspect(math.Clamp(aspect, 0.4, 2.5))
 	ent:SetSize(size)
-	ent:SetAuthor(utf8.force(ply:Nick()):sub(1, 64))
+	ent:SetAuthor(utf8.force(author:sub(1, 64)))
 	ent:SetTime(math.Clamp(time, 0, os.time()))
+
+	if IsValid(ply) then
+		ent.photo_owner = ply
+		ent:SetSpawner(ply:AccountID() or 0)
+	end
+
+	return ent
+end
+
+local function Finish(ply, ent)
+	ent:Spawn()
+	ent:Activate()
+	if not IsValid(ply) then return end
+	if ent.CPPISetOwner then ent:CPPISetOwner(ply) end
+	hook.Run("PlayerSpawnedSENT", ply, ent)
+
+	if not photos.GetOwner(ent:GetFile()) then
+		ServerLog(("[Photos] %s <%s> presents %s\n"):format(ply:Nick(), ply:SteamID(), ent:GetFile()))
+	end
+end
+
+function photos.Spawn(ply, name, w, h, time)
+	local ent = Create(ply, name, w / h, photos.SIZES[2][2], ply:Nick(), time)
+	if not ent then return end
 	local pos, ang = FindPlace(ply, ent:GetPhotoSize())
 	ent:SetPos(pos)
 	ent:SetAngles(ang)
-	ent.photo_owner = ply
-	ent:Spawn()
-	ent:Activate()
-	if ent.CPPISetOwner then ent:CPPISetOwner(ply) end
-	hook.Run("PlayerSpawnedSENT", ply, ent)
+	Finish(ply, ent)
 	undo.Create("Photo")
 	undo.AddEntity(ent)
 	undo.SetPlayer(ply)
@@ -165,6 +211,35 @@ function photos.Spawn(ply, name, w, h, time)
 
 	return ent
 end
+
+local function IsNumber(value)
+	return isnumber(value) and value == value and math.abs(value) < math.huge
+end
+
+-- Everything in a dupe can be written by the player
+duplicator.RegisterEntityClass("sent_photo", function(ply, data)
+	local vars = istable(data.DT) and data.DT or {}
+	local name = vars.File
+	if not isstring(name) or not photos.GetOwner(name) and not photos.IsLink(name) then return end
+	if not isvector(data.Pos) or not isangle(data.Angle) then return end
+	local size = photos.SIZES[2][2]
+
+	for _, known in ipairs(photos.SIZES) do
+		if known[2] == vars.Size then size = known[2] end
+	end
+
+	-- links are by whoever puts them up
+	local owner = photos.GetOwner(name)
+	local author = owner and player.GetByAccountID(owner) or not owner and ply
+	author = IsValid(author) and author:Nick() or isstring(vars.Author) and vars.Author or "?"
+	local ent = Create(ply, name, IsNumber(vars.Aspect) and vars.Aspect or 1.5, size, author, IsNumber(vars.Time) and vars.Time or os.time())
+	if not ent then return end
+	ent:SetPos(data.Pos)
+	ent:SetAngles(data.Angle)
+	Finish(ply, ent)
+
+	return ent
+end, "Data")
 
 -- From the upload server and from the world
 local function Delete(ply, name)
@@ -206,8 +281,8 @@ local receivers = {
 	end,
 	[photos.SPAWN] = function(ply)
 		local name, w, h, time = net.ReadString(), net.ReadUInt(13), net.ReadUInt(13), net.ReadUInt(32)
-		-- only their own ones
-		if photos.GetOwner(name) ~= ply:AccountID() or w < 16 or h < 16 then return end
+		-- only their own ones, or from a site gurl allows
+		if photos.GetOwner(name) ~= ply:AccountID() and not photos.IsLink(name) or w < 16 or h < 16 then return end
 		if Take(ply, "spawn", 4, 0.5) then photos.Spawn(ply, name, w, h, time) end
 	end,
 	[photos.REMOVE] = function(ply)

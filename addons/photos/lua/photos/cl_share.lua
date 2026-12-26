@@ -44,6 +44,12 @@ local function Spawn(entry)
 	end)
 end
 
+photos.Present = Spawn
+
+local function Remove(ent)
+	Send(photos.REMOVE, function() net.WriteEntity(ent) end)
+end
+
 local function Delete(name)
 	Send(photos.DELETE, function() net.WriteString(name) end)
 	ForgetMine(name, true)
@@ -56,22 +62,30 @@ function photos.AskDelete(name, done)
 	end, Phrase("GameUI_Cancel", "Cancel"))
 end
 
+-- The file too if it is theirs
+function photos.AskRemove(ent, done)
+	if photos.CanDelete(ent:GetFile(), LocalPlayer()) then return photos.AskDelete(ent:GetFile(), done) end
+	Remove(ent)
+	if done then done() end
+end
+
 function photos.Save(name, time)
 	photos.Fetch(name, function(data, why)
 		if not data then return Notify(why, BAD) end
-		local path = "photos/saved/" .. os.date("%Y-%m-%d_%H-%M-%S", time) .. "_" .. name:match("/(%x%x%x%x%x%x%x%x)") .. ".jpg"
+		local path = "photos/saved/" .. os.date("%Y-%m-%d_%H-%M-%S", time) .. "_" .. util.SHA256(name):sub(1, 8) .. ".jpg"
 		file.Write(path, data)
 		Notify("Saved to garrysmod/data/" .. path)
 	end)
 end
 
 function photos.CopyLink(name)
-	SetClipboardText(photos.URL .. name)
+	SetClipboardText(photos.GetLink(name))
 	Notify("Link copied")
 end
 
-function photos.OpenAuthor(name)
-	gui.OpenURL("https://steamcommunity.com/profiles/[U:1:" .. photos.GetOwner(name) .. "]")
+function photos.OpenAuthor(ent)
+	if not IsValid(ent) then return end
+	gui.OpenURL("https://steamcommunity.com/profiles/[U:1:" .. ent:GetAccount() .. "]")
 end
 
 -- Uploading
@@ -384,6 +398,8 @@ function photos.OpenShare()
 	share = Button(bottom, "Share And Present", "icon16/picture_go.png", RIGHT, 150, function() if selected then ShareEntry(selected) end end, "Uploads the photo to our server and puts it in front of you, everybody can see it")
 	send = Button(bottom, "Send To Friends", "icon16/user_go.png", RIGHT, 130, function() if selected then SendEntry(selected) end end, "Straight to your Steam friends on this server who also have photos_p2p on. Not uploaded.")
 
+	Button(bottom, "From Link", "icon16/link_add.png", LEFT, 100, photos.AskLink, "Puts up a picture from another site, if the site is on the whitelist")
+
 	delete = Button(bottom, Phrase("GameUI_Delete", "Delete"), "icon16/bin.png", RIGHT, 80, function()
 		if not selected or not selected.shared then return end
 		photos.AskDelete(selected.shared.file, function() if IsValid(window) then window:Reload() end end)
@@ -473,7 +489,7 @@ function photos.Open(ent)
 
 	Button("Download", "icon16/disk.png", function() photos.Save(name, time) end)
 	Button(Phrase("GameUI_Workshop_CopyToClipboard", "Copy Link"), "icon16/link.png", function() photos.CopyLink(name) end)
-	Button("Author", "icon16/user.png", function() photos.OpenAuthor(name) end, "Steam profile")
+	Button("Author", "icon16/user.png", function() photos.OpenAuthor(ent) end, "Steam profile")
 	if not photos.CanEdit(ent, LocalPlayer()) then return end
 
 	Button(Phrase("addons.size", "Size"), "icon16/arrow_out.png", function()
@@ -483,9 +499,11 @@ function photos.Open(ent)
 	end)
 
 	Button(Phrase("remove", "Remove"), "icon16/cross.png", function()
-		Send(photos.REMOVE, function() net.WriteEntity(ent) end)
+		Remove(ent)
 		viewer:Remove()
 	end, "Only this one here, the photo stays in Shared By Me")
+
+	if not photos.CanDelete(name, LocalPlayer()) then return end
 
 	Button(Phrase("GameUI_Delete", "Delete"), "icon16/bin.png", function()
 		photos.AskDelete(name, function() if IsValid(viewer) then viewer:Remove() end end)
@@ -501,13 +519,17 @@ local function CanEditPhoto(_, ent)
 	return IsPhoto(_, ent) and photos.CanEdit(ent, LocalPlayer())
 end
 
+local function CanDeletePhoto(_, ent)
+	return IsPhoto(_, ent) and photos.CanDelete(ent:GetFile(), LocalPlayer())
+end
+
 for i, property in ipairs({
 	{"open", "Open Photo", "picture", IsPhoto, function(ent) photos.Open(ent) end},
 	{"save", "Download Photo", "disk", IsPhoto, function(ent) photos.Save(ent:GetFile(), ent:GetTime()) end},
 	{"link", "Copy Photo Link", "link", IsPhoto, function(ent) photos.CopyLink(ent:GetFile()) end},
-	{"author", "Photo Author", "user", IsPhoto, function(ent) photos.OpenAuthor(ent:GetFile()) end},
+	{"author", "Photo Author", "user", IsPhoto, function(ent) photos.OpenAuthor(ent) end},
 	{"size", "Photo Size", "arrow_out", CanEditPhoto, function() end, function(_, option, ent) AddSizes(option:AddSubMenu(), ent) end},
-	{"delete", "Delete Photo From Server", "bin", CanEditPhoto, function(ent) photos.AskDelete(ent:GetFile()) end}
+	{"delete", "Delete Photo From Server", "bin", CanDeletePhoto, function(ent) photos.AskDelete(ent:GetFile()) end}
 }) do
 	properties.Add("photos_" .. property[1], {
 		MenuLabel = property[2],

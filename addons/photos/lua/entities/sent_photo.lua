@@ -7,8 +7,6 @@ ENT.Base = "base_anim"
 ENT.PrintName = "Photo"
 ENT.Author = "Python1320"
 ENT.Spawnable = false -- comes from the camera
-ENT.DoNotDuplicate = true
-ENT.DisableDuplicator = true
 ENT.RenderGroup = RENDERGROUP_OPAQUE
 
 function ENT:SetupDataTables()
@@ -17,6 +15,14 @@ function ENT:SetupDataTables()
 	self:NetworkVar("Float", 0, "Aspect")
 	self:NetworkVar("Float", 1, "Size")
 	self:NetworkVar("Int", 0, "Time")
+	self:NetworkVar("Int", 1, "Spawner") -- account id
+	-- autorun/photos.lua has already checked what is in a dupe and set it
+	if SERVER then self.RestoreNetworkVars = function() end end
+end
+
+-- The account id of who it is by
+function ENT:GetAccount()
+	return photos.GetOwner(self:GetFile()) or self:GetSpawner()
 end
 
 -- Width and height
@@ -176,7 +182,7 @@ local buttons = {
 		color = Color(110, 45, 45),
 		hover = Color(170, 60, 60),
 		can = function(ent) return photos.CanEdit(ent, LocalPlayer()) end,
-		click = function(ent) photos.AskDelete(ent:GetFile()) end
+		click = function(ent) photos.AskRemove(ent) end
 	}
 }
 
