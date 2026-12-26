@@ -166,6 +166,7 @@ end
 local enabled = CreateClientConVar("glide_gamepad", "1", true, false, "Drive vehicles with a gamepad, needs the joystick module", 0, 1)
 local deadzone = CreateClientConVar("glide_gamepad_deadzone", "0.15", true, false, "How far the sticks move before they do something", 0, 0.9)
 local look = CreateClientConVar("glide_gamepad_look", "1", true, false, "How fast the right stick turns the camera", 0, 10)
+local follow = CreateClientConVar("glide_gamepad_follow", "1", true, false, "Outside of Glide the camera turns to where you drive when the right stick isn't used", 0, 1)
 local invert = CreateClientConVar("glide_gamepad_invert_pitch", "0", true, false, "Left stick forward is nose up", 0, 1)
 
 local SETUP = "glide_gamepad.json"
@@ -464,9 +465,15 @@ local KEYS = {
 local MAX_MOVE = 400 -- full gas
 local KEY_THRESHOLD = 0.4
 local LOOK_SPEED = 150 -- degrees per second
+local AHEAD = 90 -- yaw straight ahead, view angles in a vehicle are relative to it
+local FOLLOW_AFTER = 1.5 -- seconds after looking around
+local FOLLOW_MIN_SPEED = 100
+local FOLLOW_MAX = 45 -- degrees from straight ahead, for drifting
+local FOLLOW_FAST = 800 -- speed at which it turns the fastest
+local FOLLOW_PITCH = 8 -- a bit from above in third person
 
 local seat, seat_ready, seat_analog
-local next_read, last_look = 0, 0
+local next_read, last_look, looked, drove = 0, 0, 0, 0
 local move, side, keys, look_x, look_y = 0, 0, 0, 0, 0
 
 local function ReadSeat()
@@ -488,11 +495,28 @@ local function ReadSeat()
 	if pad and look:GetFloat() > 0 then look_x, look_y = WithDeadzone(GetPadAxis(3)), WithDeadzone(GetPadAxis(4)) end
 end
 
+-- Turns the camera to where the vehicle goes, but not backwards. Like in GTA it swings behind and is faster at speed.
+local function FollowDirection(cmd, passed)
+	local parent = seat:GetParent()
+	local velocity = (IsValid(parent) and parent or seat):GetVelocity()
+	velocity.z = 0
+	local speed = velocity:Length()
+	if speed < FOLLOW_MIN_SPEED then return end
+	local direction = math.AngleDifference(seat:WorldToLocalAngles(velocity:Angle()).y, AHEAD)
+	if math.abs(direction) > 90 then return end
+	local angles = cmd:GetViewAngles()
+	local missing = math.AngleDifference(AHEAD + math.Clamp(direction, -FOLLOW_MAX, FOLLOW_MAX), angles.y)
+	local amount = math.min(passed * math.Remap(math.min(speed, FOLLOW_FAST), FOLLOW_MIN_SPEED, FOLLOW_FAST, 1, 4), 1)
+	angles.y = math.NormalizeAngle(angles.y + missing * amount)
+	angles.p = Lerp(amount, angles.p, seat:GetThirdPersonMode() and FOLLOW_PITCH or 0)
+	cmd:SetViewAngles(angles)
+end
+
 local function DriveSeat(cmd)
 	local vehicle = LocalPlayer():GetVehicle()
 
 	if vehicle ~= seat then
-		seat, seat_ready = vehicle, false
+		seat, seat_ready, drove = vehicle, false, 0
 		if not IsValid(vehicle) then return end
 		local parent = vehicle:GetParent()
 		seat_analog = ANALOG_VEHICLES[vehicle:GetClass()]
@@ -518,12 +542,18 @@ local function DriveSeat(cmd)
 
 	if keys ~= 0 then cmd:SetButtons(bit.bor(cmd:GetButtons(), keys)) end
 
+	if move ~= 0 or side ~= 0 then drove = time end
+	if cmd:GetMouseX() ~= 0 or cmd:GetMouseY() ~= 0 then looked = time end
+
 	if look_x ~= 0 or look_y ~= 0 then
+		looked = time
 		local angles = cmd:GetViewAngles()
 		local speed = look:GetFloat() * LOOK_SPEED * passed
 		angles.y = math.NormalizeAngle(angles.y - look_x * speed)
 		angles.p = math.Clamp(angles.p + look_y * speed, -89, 89)
 		cmd:SetViewAngles(angles)
+	elseif follow:GetBool() and drove + 3 > time and looked + FOLLOW_AFTER < time then
+		FollowDirection(cmd, passed)
 	end
 end
 
@@ -810,6 +840,8 @@ hook.Add("PopulateToolMenu", TAG, function()
 		panel:NumSlider("Deadzone", "glide_gamepad_deadzone", 0, 0.9, 2)
 		panel:ControlHelp("For the Xbox layout. The setup has its own ones.")
 		panel:NumSlider("Camera Speed", "glide_gamepad_look", 0, 10, 1)
+		panel:CheckBox("Camera Follows Where You Drive", "glide_gamepad_follow")
+		panel:ControlHelp("Outside of Glide, which has its own camera settings.")
 		panel:CheckBox("Stick Forward Is Nose Up", "glide_gamepad_invert_pitch")
 	end)
 end)
