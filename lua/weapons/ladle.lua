@@ -13,8 +13,8 @@ SWEP.Instructions = "Mouse1: pour water\nMouse2: throw water, shove\nRefill at a
 
 SWEP.Spawnable = true
 
-SWEP.Slot = 0
-SWEP.SlotPos = 1
+SWEP.Slot = 1
+SWEP.SlotPos = 5 -- below weapon_slap
 
 SWEP.HoldType = "slam"
 SWEP.PourHoldType = "pistol"
@@ -823,6 +823,21 @@ if CLIENT then
         end
 
         vm:SetBoneMatrix(upper, bent)
+    end
+
+    -- A symbol from the font which HL2 has for its own weapon icons
+    local ICON = "|"
+
+    surface.CreateFont("ladle_icon", {
+        font = "HalfLife2",
+        size = ScreenScale(60),
+        weight = 0,
+        antialias = true,
+        additive = true
+    })
+
+    function SWEP:DrawWeaponSelection(x, y, w, h, alpha)
+        draw.SimpleText(ICON, "ladle_icon", x + w / 2, y + h / 2, Color(255, 220, 0, alpha), TEXT_ALIGN_CENTER, TEXT_ALIGN_CENTER)
     end
 
     function SWEP:PreDrawViewModel(vm, _, ply, flags)
