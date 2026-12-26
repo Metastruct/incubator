@@ -620,24 +620,30 @@ These files are programs and have full access to your PC, so only install them i
 
 local NO_DEVICE = [[The joystick module works, but no gamepad or wheel was found.
 
-1. Plug it in and restart Garry's Mod, it is only looked for when the game starts.
-2. If it still isn't found, look at Garry's Mod, Properties, Controller in Steam. With Steam Input the game should get a gamepad, not a keyboard and mouse.]]
+1. Plug it in, turn it on and press Scan.
+2. If it still isn't found, look at Garry's Mod, Properties, Controller in Steam. With Steam Input the game should get a gamepad, not a keyboard and mouse. Press Scan again after changing it.
+3. If that doesn't help, restart Garry's Mod while it is plugged in.]]
+
+local OpenSetup
+
+local function Scan()
+	joystick.restart()
+	OpenSetup()
+end
 
 local function ShowHelp(text, url)
 	window = vgui.Create("DFrame")
 	window:SetTitle("Glide Gamepad And Wheel")
 	window:SetIcon("icon16/controller.png")
-	window:SetSize(540, url and 330 or 190)
+	window:SetSize(540, url and 330 or 230)
 	window:Center()
 	window:MakePopup()
 
-	if url then
-		local button = vgui.Create("DButton", window)
-		button:Dock(BOTTOM)
-		button:SetTall(28)
-		button:SetText("Open The Download Page")
-		button.DoClick = function() gui.OpenURL(url) end
-	end
+	local button = vgui.Create("DButton", window)
+	button:Dock(BOTTOM)
+	button:SetTall(28)
+	button:SetText(url and "Open The Download Page" or "Scan")
+	button.DoClick = url and function() gui.OpenURL(url) end or Scan
 
 	-- can be selected and copied
 	local entry = vgui.Create("DTextEntry", window)
@@ -649,7 +655,7 @@ local function ShowHelp(text, url)
 	entry:SetText(text)
 end
 
-local function OpenSetup()
+function OpenSetup()
 	if IsValid(window) then window:Remove() end
 	if not joystick or not joystick.count then return ShowHelp(NO_MODULE, MODULE_URL) end
 	if joystick.count() == 0 then return ShowHelp(NO_DEVICE) end
@@ -665,8 +671,17 @@ local function OpenSetup()
 		RefreshAll()
 	end
 	window.OnRemove = function() timer.Simple(0, Restart) end
-	local help = vgui.Create("DLabel", window)
-	help:Dock(BOTTOM)
+	local bottom = vgui.Create("Panel", window)
+	bottom:Dock(BOTTOM)
+	bottom:SetTall(24)
+	local scan = vgui.Create("DButton", bottom)
+	scan:Dock(RIGHT)
+	scan:SetWide(60)
+	scan:SetText("Scan")
+	scan:SetTooltip("Looks for devices again, if one was plugged in just now")
+	scan.DoClick = Scan
+	local help = vgui.Create("DLabel", bottom)
+	help:Dock(FILL)
 	help:SetText("Set asks how far you want to move it, that becomes 100%. Buttons are in joyconfig.")
 
 	for _, control in ipairs(CONTROLS) do
