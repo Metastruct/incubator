@@ -938,9 +938,23 @@ if CLIENT then
         return pos + ang:Up() * (5 - extend * 1.5) - ang:Right() * (2 + extend * 5) + ang:Forward() * (extend * 4 - (self.pull or 0)), ang
     end
 
+    -- All weapons share the view model. The ladle can be gone without knowing who had it, so this is not left to the ladle.
+    local function ShowOtherWeapon(vm, _, wep)
+        if not vm.ladle_hidden or IsValid(wep) and wep:GetClass() == "ladle" then return end
+        vm.ladle_hidden = nil
+        vm:SetMaterial("")
+        hook.Remove("PreDrawViewModel", "ladle")
+    end
+
     function SWEP:PostDrawViewModel(vm, _, _, flags)
         if not IsValid(vm) then return end
         vm:SetMaterial("engine/occlusionproxy")
+
+        if not vm.ladle_hidden then
+            vm.ladle_hidden = true
+            hook.Add("PreDrawViewModel", "ladle", ShowOtherWeapon)
+        end
+
         self:DrawViewPot(vm, flags)
     end
 
@@ -968,15 +982,6 @@ end
 
 function SWEP:OnRemove()
     self:SetFlowSound(false)
-
-    if CLIENT then
-        local owner = self:GetOwner() or LocalPlayer()
-
-        if IsValid(owner) then
-            local vm = owner:GetViewModel() or NULL
-            if IsValid(vm) then vm:SetMaterial() end
-        end
-    end
 end
 
 function SWEP:Holster(wep)
