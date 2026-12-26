@@ -66,6 +66,20 @@ if SERVER then
 	local TIMEOUT = 0.5
 	local FLOATS = {"steer", "accelerate", "brake", "lean_pitch", "pitch", "roll", "yaw", "throttle"}
 	local active = {} -- by player
+	local turning = {} -- by vehicle, who drives it with their own turn speed
+
+	-- How fast the wheels follow the stick, from the driver's glide_gamepad_turn_speed. The vehicle's own setting stays as it is.
+	local function SetTurnSpeed(vehicle, ply)
+		if turning[vehicle] or not vehicle.GetSteerConeChangeRate then return end
+		local original = vehicle.GetSteerConeChangeRate
+		turning[vehicle] = {ply = ply, original = original}
+
+		vehicle.GetSteerConeChangeRate = function(self)
+			local speed = IsValid(ply) and ply:GetInfoNum("glide_gamepad_turn_speed", 1) or 1
+
+			return original(self) * math.Clamp(speed, 0.2, 3)
+		end
+	end
 
 	-- The pad was let go or the player left
 	local function Release(ply)
@@ -112,6 +126,7 @@ if SERVER then
 		end
 
 		state.expires = CurTime() + TIMEOUT
+		SetTurnSpeed(vehicle, ply)
 		vehicle:AwakePhysics()
 
 		if IsAircraft(vehicle) then
@@ -156,6 +171,15 @@ if SERVER then
 		for ply, state in pairs(active) do
 			if not IsValid(ply) or state.expires < time or GetDriven(ply) ~= state.vehicle then Release(ply) end
 		end
+
+		for vehicle, turn in pairs(turning) do
+			if not IsValid(vehicle) then
+				turning[vehicle] = nil
+			elseif not IsValid(turn.ply) or GetDriven(turn.ply) ~= vehicle then
+				vehicle.GetSteerConeChangeRate = turn.original
+				turning[vehicle] = nil
+			end
+		end
 	end)
 
 	hook.Add("PlayerDisconnected", TAG, Release)
@@ -166,6 +190,7 @@ end
 local enabled = CreateClientConVar("glide_gamepad", "1", true, false, "Drive vehicles with a gamepad, needs the joystick module", 0, 1)
 local deadzone = CreateClientConVar("glide_gamepad_deadzone", "0.15", true, false, "How far the sticks move before they do something", 0, 0.9)
 local sensitivity = CreateClientConVar("glide_gamepad_sensitivity", "1", true, false, "How quickly the left stick steers, lower is finer near the middle. All the way is always full", 0.2, 3)
+CreateClientConVar("glide_gamepad_turn_speed", "1", true, true, "How fast the wheels of Glide cars and bikes follow the stick", 0.2, 3)
 local look = CreateClientConVar("glide_gamepad_look", "1", true, false, "How fast the right stick turns the camera", 0, 10)
 local follow = CreateClientConVar("glide_gamepad_follow", "1", true, false, "Outside of Glide the camera turns to where you drive when the right stick isn't used", 0, 1)
 local invert = CreateClientConVar("glide_gamepad_invert_pitch", "0", true, false, "Left stick forward is nose up", 0, 1)
@@ -849,6 +874,8 @@ hook.Add("PopulateToolMenu", TAG, function()
 		panel:ControlHelp("For the Xbox layout. The setup has its own ones.")
 		panel:NumSlider("Left Stick Sensitivity", "glide_gamepad_sensitivity", 0.2, 3, 2)
 		panel:ControlHelp("Lower is finer near the middle. All the way is always full steering.")
+		panel:NumSlider("Wheel Turn Speed", "glide_gamepad_turn_speed", 0.2, 3, 2)
+		panel:ControlHelp("How fast the wheels follow the stick, for Glide cars and bikes.")
 		panel:NumSlider("Camera Speed", "glide_gamepad_look", 0, 10, 1)
 		panel:CheckBox("Camera Follows Where You Drive", "glide_gamepad_follow")
 		panel:ControlHelp("Outside of Glide, which has its own camera settings.")
