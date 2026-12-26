@@ -23,3 +23,7 @@ The HUD hint is an example of `hookgroup`: `HUDPaint` is hooked only while a bir
 
 The CDN caches files for a year. After changing a sound, raise `SND_VERSION`.
 After changing the texture, give it a new filename and update `TEXTURE`.
+
+## Credits
+
+Sounds: "Ranking Best AWEBO BIRD Sounds", https://www.youtube.com/watch?v=SC_0XrwOQjA
