@@ -393,7 +393,17 @@ local told
 
 local function Start(_, seat)
 	Stop()
-	if not enabled:GetBool() or seat ~= 1 or not joystick or not joystick.count then return end
+	if not enabled:GetBool() or seat ~= 1 then return end
+
+	if not joystick or not joystick.count then
+		-- the game itself knows about Xbox pads
+		local found = GetConVar("joy_xcontroller_found")
+		if told or not found or not found:GetBool() then return end
+		told = true
+
+		return notification.AddLegacy("To drive with your gamepad enter glide_gamepad_setup in the console", NOTIFY_HINT, 8)
+	end
+
 	-- the other addon for this, both at once don't work
 	local other = GetConVar("cm_support_disabled")
 	if other and not other:GetBool() then return end
@@ -596,13 +606,53 @@ local function AddRow(control)
 	Update()
 end
 
-local function OpenSetup()
-	if not joystick or not joystick.count then
-		return Derma_Message("This needs the joystick module: gmcl_joystick in garrysmod/lua/bin", "Glide Gamepad", "OK")
+local MODULE_URL = "https://github.com/AmyJeanes/Joystick-Module/tree/main/lua/bin"
+
+local NO_MODULE = [[Your game doesn't have the joystick module yet, without it Glide can't see your gamepad or wheel.
+
+1. Open the download page and download all gmcl_joystick files there.
+2. In Steam: right click Garry's Mod, Manage, Browse local files. Put the files into garrysmod/lua/bin. Make the folder bin if it isn't there.
+3. Plug in your gamepad or wheel and restart Garry's Mod.
+4. Join again and enter glide_gamepad_setup in the console, or go to Utilities, Glide Gamepad in the spawn menu.
+5. An Xbox gamepad works right away. For anything else press Set for steering, accelerate and brake.
+
+These files are programs and have full access to your PC, so only install them if you want to. They are not made by this server.]]
+
+local NO_DEVICE = [[The joystick module works, but no gamepad or wheel was found.
+
+1. Plug it in and restart Garry's Mod, it is only looked for when the game starts.
+2. If it still isn't found, look at Garry's Mod, Properties, Controller in Steam. With Steam Input the game should get a gamepad, not a keyboard and mouse.]]
+
+local function ShowHelp(text, url)
+	window = vgui.Create("DFrame")
+	window:SetTitle("Glide Gamepad And Wheel")
+	window:SetIcon("icon16/controller.png")
+	window:SetSize(540, url and 330 or 190)
+	window:Center()
+	window:MakePopup()
+
+	if url then
+		local button = vgui.Create("DButton", window)
+		button:Dock(BOTTOM)
+		button:SetTall(28)
+		button:SetText("Open The Download Page")
+		button.DoClick = function() gui.OpenURL(url) end
 	end
 
-	if joystick.count() == 0 then return Derma_Message("No gamepad or wheel found. Plug it in and join again.", "Glide Gamepad", "OK") end
+	-- can be selected and copied
+	local entry = vgui.Create("DTextEntry", window)
+	entry:Dock(FILL)
+	entry:DockMargin(0, 0, 0, 4)
+	entry:SetMultiline(true)
+	entry:SetEditable(false)
+	entry:SetVerticalScrollbarEnabled(true)
+	entry:SetText(text)
+end
+
+local function OpenSetup()
 	if IsValid(window) then window:Remove() end
+	if not joystick or not joystick.count then return ShowHelp(NO_MODULE, MODULE_URL) end
+	if joystick.count() == 0 then return ShowHelp(NO_DEVICE) end
 	FindDevices()
 	window = vgui.Create("DFrame")
 	window:SetTitle("Glide Gamepad And Wheel")
