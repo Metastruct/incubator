@@ -1,0 +1,11 @@
+{
+	"title" : "Distance field fonts",
+	"type" : "tool",
+	"tags" : [ "build", "fun" ],
+	"ignore" : [
+		"*.psd",
+		"*.vcproj",
+		"*.git*",
+		"*.bat"
+	]
+}
