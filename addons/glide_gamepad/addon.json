@@ -1,0 +1,11 @@
+{
+	"title" : "Glide Gamepad",
+	"type" : "vehicle",
+	"tags" : [ "fun", "realism" ],
+	"ignore" : [
+		"*.psd",
+		"*.vcproj",
+		"*.git*",
+		"*.bat"
+	]
+}
