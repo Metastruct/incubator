@@ -782,9 +782,7 @@ end
 
 local MODULE_URL = "https://github.com/AmyJeanes/Joystick-Module/tree/main/lua/bin"
 
-local NO_MODULE = [[Your game doesn't have the joystick module yet, without it Glide can't see your gamepad or wheel.
-
-1. Open the download page and download all gmcl_joystick files there.
+local INSTALL = [[1. Open the download page and download all gmcl_joystick files there.
 2. In Steam: right click Garry's Mod, Manage, Browse local files. Put the files into garrysmod/lua/bin. Make the folder bin if it isn't there.
 3. Plug in your gamepad or wheel and restart Garry's Mod.
 4. Join again and enter glide_gamepad_setup in the console, or go to Utilities, Glide Gamepad in the spawn menu.
@@ -792,11 +790,13 @@ local NO_MODULE = [[Your game doesn't have the joystick module yet, without it G
 
 These files are programs and have full access to your PC, so only install them if you want to. They are not made by this server.]]
 
-local NO_DEVICE = [[The joystick module works, but no gamepad or wheel was found.
+local NO_MODULE = "Your game doesn't have the joystick module yet, without it Glide can't see your gamepad or wheel.\n\n" .. INSTALL
 
-1. Plug it in, turn it on and press Scan.
+local NOT_FOUND = [[1. Plug it in, turn it on and press Scan.
 2. If it still isn't found, look at Garry's Mod, Properties, Controller in Steam. With Steam Input the game should get a gamepad, not a keyboard and mouse. Press Scan again after changing it.
 3. If that doesn't help, restart Garry's Mod while it is plugged in.]]
+
+local NO_DEVICE = "The joystick module works, but no gamepad or wheel was found.\n\n" .. NOT_FOUND
 
 local OpenSetup
 
@@ -880,6 +880,13 @@ hook.Add("PopulateToolMenu", TAG, function()
 		panel:CheckBox("Camera Follows Where You Drive", "glide_gamepad_follow")
 		panel:ControlHelp("Outside of Glide, which has its own camera settings.")
 		panel:CheckBox("Stick Forward Is Nose Up", "glide_gamepad_invert_pitch")
+
+		panel:Help("How To Set It Up"):SetFont("DermaDefaultBold")
+		panel:Help(joystick and joystick.count and "You already have the joystick module, so you can skip this part." or "This needs the joystick module, which your game doesn't have yet.")
+		panel:Help(INSTALL)
+		panel:Button("Open The Download Page").DoClick = function() gui.OpenURL(MODULE_URL) end
+		panel:Help("If Your Gamepad Or Wheel Isn't Found"):SetFont("DermaDefaultBold")
+		panel:Help("Scan is in the setup window.\n\n" .. NOT_FOUND)
 	end)
 end)
 
