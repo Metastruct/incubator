@@ -455,6 +455,11 @@ if CLIENT then
         ["$nocull"] = "1"
     })
 
+    -- Shaders can ask for the depth of everything on the screen, which is drawn separately
+    local function IsDepthPass(flags)
+        return flags ~= nil and bit.band(flags, STUDIO_SSAODEPTHTEXTURE) ~= 0
+    end
+
     -- How far the hand is extended and the pot tilted. The hand goes first and comes back last.
     -- Only call this when drawing: the view model position is also asked for while old ticks are predicted again,
     -- with the old water mode, and the hand would go back and forth for as long as the ping.
@@ -614,7 +619,7 @@ if CLIENT then
         mesh.End()
     end
 
-    function SWEP:DrawPot(pos, ang)
+    function SWEP:DrawPot(pos, ang, flags)
         if not IsValid(pot) then
             pot = ClientsideModel(self.WorldModel, RENDERGROUP_OTHER)
             if not IsValid(pot) then return end
@@ -625,7 +630,8 @@ if CLIENT then
         pot:SetAngles(ang)
         pot:SetupBones()
         render.SetColorModulation(1, 1, 1)
-        pot:DrawModel()
+        pot:DrawModel(flags)
+        if IsDepthPass(flags) then return end
         DrawWater(pos, ang, self:GetWater(), self:GetSlosh(pos, ang))
     end
 
@@ -819,9 +825,24 @@ if CLIENT then
         vm:SetBoneMatrix(upper, bent)
     end
 
-    function SWEP:PreDrawViewModel(vm)
-        if vm.ladle_bend then return end
-        vm.ladle_bend = vm:AddCallback("BuildBonePositions", BendArm)
+    function SWEP:PreDrawViewModel(vm, _, ply, flags)
+        if not vm.ladle_bend then
+            vm.ladle_bend = vm:AddCallback("BuildBonePositions", BendArm)
+        end
+
+        if not IsDepthPass(flags) then return end
+        -- The material which hides the crowbar does nothing here, fog and light would show its shape.
+        -- Only draw the hands and the pot.
+        vm:SetupBones()
+        local hands = ply:GetHands()
+
+        if IsValid(hands) and IsValid(hands:GetParent()) then
+            hands:DrawModel(flags)
+        end
+
+        self:DrawViewPot(vm, flags)
+
+        return true
     end
 
     -- The view model has its own field of view, returns where in the world something in it is seen
@@ -902,9 +923,13 @@ if CLIENT then
         return pos + ang:Up() * (5 - extend * 1.5) - ang:Right() * (2 + extend * 5) + ang:Forward() * (extend * 4 - (self.pull or 0)), ang
     end
 
-    function SWEP:PostDrawViewModel(vm, ply, wep)
+    function SWEP:PostDrawViewModel(vm, _, _, flags)
         if not IsValid(vm) then return end
         vm:SetMaterial("engine/occlusionproxy")
+        self:DrawViewPot(vm, flags)
+    end
+
+    function SWEP:DrawViewPot(vm, flags)
         local bone = vm:LookupBone("ValveBiped.Bip01_R_Hand")
         local matrix = bone and vm:GetBoneMatrix(bone)
         if not matrix then return end
@@ -916,9 +941,10 @@ if CLIENT then
         -- Same place on the screen as the hand but with the depth of the world, so that things in front of it hide it
         cam.Start3D(view.origin, view.angles, view.fovviewmodel, view.x, view.y, view.width, view.height, view.znear, view.zfar)
         render.DepthRange(0, 1)
-        self:DrawPot(pos, ang)
+        self:DrawPot(pos, ang, flags)
         render.DepthRange(0, 0.1)
         cam.End3D()
+        if IsDepthPass(flags) then return end
         self:CheckTouch(view, (LocalToWorld(BOWL, angle_zero, pos, ang)))
         -- closer to the eye, so that it is not inside of what is in front
         self:EmitWater(LerpVector(0.6, view.origin, ViewToWorld(view, GetLip(pos, ang))))
