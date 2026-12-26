@@ -5,6 +5,8 @@ AddCSLuaFile()
 -- Xbox pads work without setting anything up. For wheels, pedals and other sticks there is glide_gamepad_setup, which
 -- also maps how far they are moved. Buttons can be bound in joyconfig (category Glide), sticks too.
 -- In aircraft the left stick is pitch and roll, the bumpers are the rudder and the triggers the throttle.
+--
+-- The same controls drive the Half-Life 2 cars and airboat, and the vehicles in KEY_VEHICLES which only know keys.
 
 local TAG = "glide_gamepad"
 
@@ -161,7 +163,7 @@ if SERVER then
 	return
 end
 
-local enabled = CreateClientConVar("glide_gamepad", "1", true, false, "Drive Glide vehicles with a gamepad, needs the joystick module", 0, 1)
+local enabled = CreateClientConVar("glide_gamepad", "1", true, false, "Drive vehicles with a gamepad, needs the joystick module", 0, 1)
 local deadzone = CreateClientConVar("glide_gamepad_deadzone", "0.15", true, false, "How far the sticks move before they do something", 0, 0.9)
 local look = CreateClientConVar("glide_gamepad_look", "1", true, false, "How fast the right stick turns the camera", 0, 10)
 local invert = CreateClientConVar("glide_gamepad_invert_pitch", "0", true, false, "Left stick forward is nose up", 0, 1)
@@ -314,6 +316,28 @@ local function ReleaseAll()
 	end
 end
 
+-- How far each of AXES is moved, 0 to 1
+local function ReadControls()
+	RefreshAll()
+	local value = {}
+
+	for i, axis in ipairs(AXES) do
+		value[i] = GetAxis(axis)
+	end
+
+	for _, control in ipairs(CONTROLS) do
+		local map = GetMap(control.id)
+
+		if map then
+			local mapped = GetMapped(map)
+			value[control.positive] = math.max(mapped, 0)
+			if control.negative then value[control.negative] = math.max(-mapped, 0) end
+		end
+	end
+
+	return value
+end
+
 local next_update = 0
 local window
 
@@ -331,24 +355,8 @@ local function Update()
 	if next_update > time then return end
 	next_update = time + RATE
 	if gui.IsGameUIVisible() or not system.HasFocus() or IsValid(window) then return ReleaseAll() end
-	RefreshAll()
 	local air = IsAircraft(vehicle)
-	local value = {}
-
-	for i, axis in ipairs(AXES) do
-		value[i] = GetAxis(axis)
-	end
-
-	for _, control in ipairs(CONTROLS) do
-		local map = GetMap(control.id)
-
-		if map then
-			local mapped = GetMapped(map)
-			value[control.positive] = math.max(mapped, 0)
-			if control.negative then value[control.negative] = math.max(-mapped, 0) end
-		end
-	end
-
+	local value = ReadControls()
 	local yaw = value[8] - value[7]
 
 	-- the bumpers
@@ -391,9 +399,9 @@ end
 
 local told
 
-local function Start(_, seat)
-	Stop()
-	if not enabled:GetBool() or seat ~= 1 then return end
+-- Looks for the devices, returns whether there is something to drive with
+local function Prepare()
+	if not enabled:GetBool() then return end
 
 	if not joystick or not joystick.count then
 		-- the game itself knows about Xbox pads
@@ -410,16 +418,119 @@ local function Start(_, seat)
 	FindPad()
 	FindDevices()
 	local ready = pad or HasBinds() or HasMaps()
-	if ready then hook.Add("Think", TAG, Update) end
-	if told or not ready and joystick.count() == 0 then return end
+	if told or not ready and joystick.count() == 0 then return ready end
 	told = true
 	if not ready then return notification.AddLegacy("To drive with your " .. joystick.name(0) .. " enter glide_gamepad_setup in the console", NOTIFY_HINT, 8) end
 	notification.AddLegacy(HasMaps() and "Driving with the controls from glide_gamepad_setup" or pad and "Gamepad: left stick steers, triggers are gas and brake. To change it: glide_gamepad_setup" or "Driving with your joyconfig binds", NOTIFY_HINT, 6)
 	local engine_joystick = GetConVar("joystick")
 	if engine_joystick and engine_joystick:GetBool() then notification.AddLegacy("If the gamepad also switches seats, enter joystick 0 in the console", NOTIFY_HINT, 8) end
+
+	return true
 end
 
+local function Start(_, seat)
+	Stop()
+	if seat == 1 and Prepare() then hook.Add("Think", TAG, Update) end
+end
+
+-- Other vehicles, these get it as normal movement
+
+-- take any amount of steering and gas
+local ANALOG_VEHICLES = {
+	prop_vehicle_jeep = true,
+	prop_vehicle_jeep_old = true,
+	prop_vehicle_airboat = true
+}
+
+-- only know pressed keys. Their seat is parented to them.
+local KEY_VEHICLES = {
+	prop_vehicle_apc = true,
+	prop_vehicle_crawler = true,
+	prop_vehicle_crane_lua = true,
+	hoverbike = true,
+	fishing_boat = true,
+	blades = true
+}
+
+local KEYS = {
+	handbrake = IN_JUMP,
+	shift_up = IN_SPEED, -- turbo
+	shift_down = IN_WALK,
+	toggle_engine = IN_RELOAD,
+	horn = IN_ATTACK2,
+	attack = IN_ATTACK
+}
+
+local MAX_MOVE = 400 -- full gas
+local KEY_THRESHOLD = 0.4
+local LOOK_SPEED = 150 -- degrees per second
+
+local seat, seat_ready, seat_analog
+local next_read, last_look = 0, 0
+local move, side, keys, look_x, look_y = 0, 0, 0, 0, 0
+
+local function ReadSeat()
+	local value = ReadControls()
+	move, side, keys = value[5] - value[6], value[2] - value[1], 0
+
+	if not seat_analog then
+		if move > KEY_THRESHOLD then keys = keys + IN_FORWARD end
+		if move < -KEY_THRESHOLD then keys = keys + IN_BACK end
+		if side > KEY_THRESHOLD then keys = keys + IN_MOVERIGHT end
+		if side < -KEY_THRESHOLD then keys = keys + IN_MOVELEFT end
+	end
+
+	for _, button in ipairs(BUTTONS) do
+		if button.land and KEYS[button[1]] and IsPressed(button) then keys = bit.bor(keys, KEYS[button[1]]) end
+	end
+
+	look_x, look_y = 0, 0
+	if pad and look:GetFloat() > 0 then look_x, look_y = WithDeadzone(GetPadAxis(3)), WithDeadzone(GetPadAxis(4)) end
+end
+
+local function DriveSeat(cmd)
+	local vehicle = LocalPlayer():GetVehicle()
+
+	if vehicle ~= seat then
+		seat, seat_ready = vehicle, false
+		if not IsValid(vehicle) then return end
+		local parent = vehicle:GetParent()
+		seat_analog = ANALOG_VEHICLES[vehicle:GetClass()]
+		seat_ready = (seat_analog or KEY_VEHICLES[vehicle:GetClass()] or IsValid(parent) and KEY_VEHICLES[parent:GetClass()]) and Prepare()
+	end
+
+	if not seat_ready then return end
+	local time = RealTime()
+	local passed = math.min(time - last_look, 0.1)
+	last_look = time
+	if gui.IsGameUIVisible() or not system.HasFocus() or IsValid(window) then return end
+
+	if next_read <= time then
+		next_read = time + RATE
+		ReadSeat()
+	end
+
+	-- the keyboard works as long as the gamepad isn't touched
+	if seat_analog then
+		if move ~= 0 then cmd:SetForwardMove(move * MAX_MOVE) end
+		if side ~= 0 then cmd:SetSideMove(side * MAX_MOVE) end
+	end
+
+	if keys ~= 0 then cmd:SetButtons(bit.bor(cmd:GetButtons(), keys)) end
+
+	if look_x ~= 0 or look_y ~= 0 then
+		local angles = cmd:GetViewAngles()
+		local speed = look:GetFloat() * LOOK_SPEED * passed
+		angles.y = math.NormalizeAngle(angles.y - look_x * speed)
+		angles.p = math.Clamp(angles.p + look_y * speed, -89, 89)
+		cmd:SetViewAngles(angles)
+	end
+end
+
+hook.Add("CreateMove", TAG, DriveSeat)
+
 local function Restart()
+	seat = nil -- looks for the devices again
 	if not Glide or not IsValid(Glide.currentVehicle) then return end
 	ReleaseAll()
 	Start(Glide.currentVehicle, Glide.currentSeatIndex)
