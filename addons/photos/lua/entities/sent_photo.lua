@@ -52,6 +52,7 @@ if SERVER then
 	end
 
 	function ENT:Resize(size)
+		if self:IsPlayerHolding() then return end
 		self:SetSize(size)
 		local mins, maxs = self:GetPhotoBounds()
 		self:PhysicsInitBox(mins, maxs)
@@ -61,11 +62,40 @@ if SERVER then
 		-- can be grabbed but nothing bumps into it
 		self:SetCollisionGroup(COLLISION_GROUP_WORLD)
 		local phys = self:GetPhysicsObject()
-		if IsValid(phys) then phys:EnableMotion(false) end
+		if not IsValid(phys) then return end
+		phys:SetMass(10)
+		phys:EnableMotion(false)
+	end
+
+	-- Into the hands, returns if it worked
+	function ENT:Grab(ply)
+		if self:IsPlayerHolding() or not photos.CanEdit(self, ply) and not (self.CPPICanPickup and self:CPPICanPickup(ply)) then return false end
+		if hook.Run("AllowPlayerPickup", ply, self) == false then return false end
+		local phys = self:GetPhysicsObject()
+		if not IsValid(phys) then return false end
+		phys:EnableMotion(true)
+		phys:Wake()
+		self.grabbed = true
+		ply:PickupObject(self)
+
+		return true
+	end
+
+	-- Stays where it is let go
+	function ENT:Think()
+		if self.grabbed and not self:IsPlayerHolding() then
+			self.grabbed = nil
+			local phys = self:GetPhysicsObject()
+			if IsValid(phys) then phys:EnableMotion(false) end
+		end
+
+		self:NextThink(CurTime())
+
+		return true
 	end
 
 	function ENT:Use(ply)
-		if not ply:IsPlayer() then return end
+		if not ply:IsPlayer() or self:Grab(ply) then return end
 		net.Start("photos")
 		net.WriteUInt(photos.OPEN, 3)
 		net.WriteEntity(self)
@@ -95,7 +125,7 @@ function ENT:Think()
 	return true
 end
 
--- A picture on the front and paper on the back, 1 unit wide and high
+-- A picture on the front and the buttons on the back, 1 unit wide and high
 local front, back
 
 local function MakeSide(x)
@@ -126,7 +156,62 @@ end
 
 local render_mesh = {}
 local TEXT_DISTANCE = 220
-local gray = Color(70, 66, 60)
+local light, gray = Color(225, 225, 230), Color(150, 150, 158)
+
+-- On the back, which is always 600 wide
+local BUTTON_Y, BUTTON_W, BUTTON_H = 28, 200, 60
+local USE_DISTANCE = 100
+
+local buttons = {
+	{
+		text = "Download",
+		x = -210,
+		color = Color(45, 85, 135),
+		hover = Color(65, 120, 190),
+		click = function(ent) photos.Save(ent:GetFile(), ent:GetTime()) end
+	},
+	{
+		text = photos.Phrase("GameUI_Delete", "Delete"),
+		x = 10,
+		color = Color(110, 45, 45),
+		hover = Color(170, 60, 60),
+		can = function(ent) return photos.CanEdit(ent, LocalPlayer()) end,
+		click = function(ent) photos.AskDelete(ent:GetFile()) end
+	}
+}
+
+local function GetButtonX(ent, button)
+	-- alone in the middle
+	return button == buttons[1] and not buttons[2].can(ent) and -BUTTON_W / 2 or button.x
+end
+
+-- The button on the back the player is looking at
+local function GetButton(ent)
+	local ply = LocalPlayer()
+	local tr = ply:GetEyeTrace()
+	if tr.Entity ~= ent or tr.HitPos:DistToSqr(tr.StartPos) > USE_DISTANCE * USE_DISTANCE then return end
+	local pos = ent:WorldToLocal(tr.HitPos)
+	if pos.x > -photos.THICK / 2 + 0.1 then return end
+	local scale = ent:GetPhotoSize() / 600
+	local x, y = -pos.y / scale, -pos.z / scale
+	if y < BUTTON_Y or y > BUTTON_Y + BUTTON_H then return end
+
+	for _, button in ipairs(buttons) do
+		local left = GetButtonX(ent, button)
+		if x >= left and x <= left + BUTTON_W and (not button.can or button.can(ent)) then return button end
+	end
+end
+
+hook.Add("PlayerBindPress", "photos", function(ply, bind, pressed)
+	if not pressed or not bind:find("+use", 1, true) then return end
+	local ent = ply:GetEyeTrace().Entity
+	if not IsValid(ent) or ent:GetClass() ~= "sent_photo" then return end
+	local button = GetButton(ent)
+	if not button then return end
+	button.click(ent)
+
+	return true
+end)
 
 surface.CreateFont("photos_back", {font = "Roboto", size = 40, weight = 500, extended = true})
 surface.CreateFont("photos_back_small", {font = "Roboto", size = 28, weight = 400, extended = true})
@@ -154,13 +239,22 @@ function ENT:Draw(flags)
 	if flags and bit.band(flags, STUDIO_SHADOWDEPTHTEXTURE) ~= 0 then return end
 	local side = is_front and 1 or -1
 	local w = self:GetPhotoSize()
-	cam.Start3D2D(self:LocalToWorld(Vector(side * (photos.THICK / 2 + 0.05), 0, 0)), self:LocalToWorldAngles(Angle(0, side * 90, 90)), w / 600)
+	cam.Start3D2D(self:LocalToWorld(Vector(side * (photos.THICK / 2 + 0.2), 0, 0)), self:LocalToWorldAngles(Angle(0, side * 90, 90)), w / 600)
 
 	if is_front then
 		DrawCentered(state, "photos_back", 0, color_white)
 	else
-		DrawCentered(self:GetAuthor(), "photos_back", -26, gray)
-		DrawCentered(os.date("%Y-%m-%d %H:%M", self:GetTime()), "photos_back_small", 18, gray)
+		DrawCentered(self:GetAuthor(), "photos_back", -56, light)
+		DrawCentered(os.date("%Y-%m-%d %H:%M", self:GetTime()), "photos_back_small", -12, gray)
+		local hovered = GetButton(self)
+
+		for _, button in ipairs(buttons) do
+			if not button.can or button.can(self) then
+				local x = GetButtonX(self, button)
+				draw.RoundedBox(8, x, BUTTON_Y, BUTTON_W, BUTTON_H, button == hovered and button.hover or button.color)
+				draw.SimpleText(button.text, "photos_back_small", x + BUTTON_W / 2, BUTTON_Y + BUTTON_H / 2, light, TEXT_ALIGN_CENTER, TEXT_ALIGN_CENTER)
+			end
+		end
 	end
 
 	cam.End3D2D()

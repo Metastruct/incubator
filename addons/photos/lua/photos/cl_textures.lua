@@ -60,6 +60,11 @@ function photos.Fetch(name, callback)
 	end, function() callback(nil, "Could not download") end)
 end
 
+-- For the browser, from the disk if it is there
+function photos.GetURL(name)
+	return file.Exists(GetPath(name), "DATA") and "asset://garrysmod/data/" .. GetPath(name) or photos.URL .. name
+end
+
 function photos.Forget(name, deleted)
 	file.Delete(GetPath(name))
 	states[name] = deleted and "This photo was deleted" or nil
@@ -135,9 +140,9 @@ function photos.GetPaper()
 	local shader = lit:GetBool() and "VertexLitGeneric" or "UnlitGeneric"
 
 	if not paper[shader] then
-		paper[shader] = CreateMaterial("photos_paper_" .. shader, shader, {
+		paper[shader] = CreateMaterial("photos_dark_" .. shader, shader, {
 			["$basetexture"] = "color/white",
-			["$color2"] = "[0.8 0.78 0.73]",
+			["$color2"] = "[0.11 0.11 0.12]",
 			["$model"] = "1"
 		})
 	end

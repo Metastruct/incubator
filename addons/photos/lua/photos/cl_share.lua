@@ -1,7 +1,5 @@
 -- The window for choosing a photo, and the one for looking at one
 
-local COLUMNS, ROWS, THUMB_W, THUMB_H = 4, 3, 256, 160
-local PER_PAGE = COLUMNS * ROWS
 local MAX_MINE = 30 -- the server keeps as many
 local MINE = "photos/mine.json"
 local Phrase = photos.Phrase
@@ -46,9 +44,34 @@ local function Spawn(entry)
 	end)
 end
 
-function photos.Delete(name)
+local function Delete(name)
 	Send(photos.DELETE, function() net.WriteString(name) end)
 	ForgetMine(name, true)
+end
+
+function photos.AskDelete(name, done)
+	Derma_Query("Delete this photo from the server?", "Delete Photo", Phrase("GameUI_Delete", "Delete"), function()
+		Delete(name)
+		if done then done() end
+	end, Phrase("GameUI_Cancel", "Cancel"))
+end
+
+function photos.Save(name, time)
+	photos.Fetch(name, function(data, why)
+		if not data then return Notify(why, BAD) end
+		local path = "photos/saved/" .. os.date("%Y-%m-%d_%H-%M-%S", time) .. "_" .. name:match("/(%x%x%x%x%x%x%x%x)") .. ".jpg"
+		file.Write(path, data)
+		Notify("Saved to garrysmod/data/" .. path)
+	end)
+end
+
+function photos.CopyLink(name)
+	SetClipboardText(photos.URL .. name)
+	Notify("Link copied")
+end
+
+function photos.OpenAuthor(name)
+	gui.OpenURL("https://steamcommunity.com/profiles/[U:1:" .. photos.GetOwner(name) .. "]")
 end
 
 -- Uploading
@@ -77,7 +100,7 @@ local function Upload(token)
 			mine[MAX_MINE + 1] = nil
 			SaveMine()
 			Spawn(entry)
-			Notify("Photo shared, use it for more options")
+			Notify("Photo shared. Use it to carry it, right click it in the context menu for more.")
 			if job.done then job.done() end
 		end,
 		failed = function(reason)
@@ -100,25 +123,14 @@ function photos.Upload(data, time, done)
 	Send(photos.TOKEN)
 end
 
--- Thumbnails: one texture reads the files and all are painted into one render target
-local loader, atlas, atlas_material
-local paint_queue = {}
-
-local function Paint(material, x, y, w, h)
-	render.PushRenderTarget(atlas)
-	cam.Start2D()
-	surface.SetDrawColor(255, 255, 255)
-	surface.SetMaterial(material)
-	surface.DrawTexturedRect(x, y, w, h)
-	cam.End2D()
-	render.PopRenderTarget()
-end
-
 -- Too large ones are made smaller
+local loader
+
 local function Shrink(data, w, h)
 	local scale = math.min(photos.SLOT_W / w, photos.SLOT_H / h, 1)
 	w, h = math.floor(w * scale), math.floor(h * scale)
 	local target = GetRenderTargetEx("photos_shrink", photos.SLOT_W, photos.SLOT_H, RT_SIZE_LITERAL, MATERIAL_RT_DEPTH_NONE, 0, 0, IMAGE_FORMAT_RGBA8888)
+	loader = loader or photos.MakeTexture("loader")
 	photos.LoadTexture(loader, data)
 	render.PushRenderTarget(target)
 	render.Clear(0, 0, 0, 255)
@@ -143,17 +155,10 @@ local function Shrink(data, w, h)
 end
 
 local jobs = {}
-local next_job = 0
 
 hook.Add("PostRender", "photos_share", function()
-	if next_job > RealTime() then return end
-	local job = table.remove(jobs, 1) or table.remove(paint_queue, 1)
-	if not job then return end
-	next_job = RealTime() + 0.05 -- decoding a large one takes about as long
-	loader = loader or photos.MakeTexture("loader")
-	atlas = atlas or GetRenderTargetEx("photos_atlas", COLUMNS * THUMB_W, ROWS * THUMB_H, RT_SIZE_LITERAL, MATERIAL_RT_DEPTH_NONE, 0, 0, IMAGE_FORMAT_RGBA8888)
-	atlas_material = atlas_material or CreateMaterial("photos_atlas", "UnlitGeneric", {["$basetexture"] = atlas:GetName(), ["$vertexcolor"] = "1"})
-	job()
+	local job = table.remove(jobs, 1)
+	if job then job() end
 end)
 
 -- Calls back with data which can be uploaded, or nil and why
@@ -172,7 +177,7 @@ function photos.Prepare(data, callback)
 	end
 end
 
--- Where the photos in the window come from. Every entry has read(callback) and time.
+-- Where the photos in the window come from. Every entry has read(callback), time and a url for the browser.
 local sources = {
 	{
 		name = "Screenshots",
@@ -187,6 +192,7 @@ local sources = {
 				entries[i] = {
 					title = name,
 					time = file.Time(path, "GAME"),
+					url = "asset://garrysmod/" .. path,
 					read = function(callback) callback(file.Read(path, "GAME")) end
 				}
 			end
@@ -206,6 +212,7 @@ local sources = {
 					title = "Shared photo",
 					time = data.time,
 					shared = data,
+					url = photos.GetURL(data.file),
 					read = function(callback) photos.Fetch(data.file, callback) end
 				}
 			end
@@ -226,6 +233,7 @@ local sources = {
 				entries[i] = {
 					title = name,
 					time = file.Time(path, "DATA"),
+					url = "asset://garrysmod/data/" .. path,
 					read = function(callback) callback(file.Read(path, "DATA")) end
 				}
 			end
@@ -261,29 +269,71 @@ local function SendEntry(entry)
 	end)
 end
 
+-- Chromium reads and decodes the pictures in its own processes, the game doesn't wait for them
+local PAGE = [[<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+html { background: #1b1b1e; color: #ccc; font: 14px Roboto, sans-serif; user-select: none; }
+body { margin: 0; padding: 4px; }
+::-webkit-scrollbar { width: 12px; }
+::-webkit-scrollbar-thumb { background: #55555c; border-radius: 6px; border: 2px solid #1b1b1e; }
+#grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
+#none { padding-top: 35vh; text-align: center; }
+#none:empty { display: none; }
+.cell { aspect-ratio: 8 / 5; background: #29292d; border: 3px solid #323236; overflow: hidden; }
+.cell:hover { border-color: #828282; }
+.cell.chosen { border-color: #5aaaff; }
+.cell img { width: 100%; height: 100%; object-fit: contain; display: block; }
+</style></head><body><div id="none"></div><div id="grid"></div><script>
+var grid = document.getElementById('grid'), chosen;
+function choose(cell, i) {
+	if (chosen) chosen.classList.remove('chosen');
+	chosen = cell;
+	cell.classList.add('chosen');
+	photos.choose(i);
+}
+function show(entries, none) {
+	chosen = null;
+	grid.textContent = '';
+	document.getElementById('none').textContent = entries.length ? '' : none;
+	scrollTo(0, 0);
+	entries.forEach(function (entry, i) {
+		var cell = document.createElement('div'), image = document.createElement('img');
+		cell.className = 'cell';
+		cell.title = entry.title;
+		image.loading = 'lazy';
+		image.decoding = 'async';
+		image.draggable = false;
+		image.src = entry.url;
+		cell.onclick = function () { choose(cell, i + 1); };
+		cell.ondblclick = function () { photos.share(); };
+		cell.oncontextmenu = function (event) {
+			event.preventDefault();
+			choose(cell, i + 1);
+			photos.menu();
+		};
+		cell.appendChild(image);
+		grid.appendChild(cell);
+	});
+}
+</script></body></html>]]
+
 function photos.OpenShare()
 	if IsValid(window) then window:Remove() end
-	local source, page, entries, selected = sources[1], 1, {}, nil
+	local source, entries, selected = sources[1], {}, nil
 	window = vgui.Create("DFrame")
 	window:SetTitle("Share Photos")
 	window:SetIcon("icon16/camera.png")
-	window:SetSize(math.min(COLUMNS * 212 + 14, ScrW()), math.min(ROWS * 137 + 122, ScrH()))
+	window:SetSize(math.min(880, ScrW()), math.min(560, ScrH()))
 	window:Center()
 	window:MakePopup()
 	local tabs = vgui.Create("Panel", window)
 	tabs:Dock(TOP)
 	tabs:SetTall(26)
-	local grid = vgui.Create("Panel", window)
+	local grid = vgui.Create("DHTML", window)
 	grid:Dock(FILL)
 	grid:DockMargin(0, 4, 0, 4)
 	local bottom = vgui.Create("Panel", window)
 	bottom:Dock(BOTTOM)
 	bottom:SetTall(28)
-	local none = vgui.Create("DLabel", grid)
-	none:Dock(FILL)
-	none:SetContentAlignment(5)
-	none:SetMouseInputEnabled(false)
-	local cells, ready = {}, {}
 
 	local function Button(parent, text, icon, dock, wide, click, tooltip)
 		local button = vgui.Create("DButton", parent)
@@ -298,7 +348,7 @@ function photos.OpenShare()
 		return button
 	end
 
-	local share, send, delete, previous, next_page
+	local share, send, delete
 
 	local function Update()
 		share:SetEnabled(selected ~= nil)
@@ -306,47 +356,19 @@ function photos.OpenShare()
 		send:SetVisible(photos.IsP2PEnabled())
 		send:SetEnabled(selected ~= nil)
 		delete:SetVisible(selected ~= nil and selected.shared ~= nil)
-		previous:SetEnabled(page > 1)
-		next_page:SetEnabled(page * PER_PAGE < #entries)
 		bottom:InvalidateLayout()
 	end
 
-	local function ShowPage(new)
-		page, selected = new, nil
-		table.Empty(paint_queue)
+	function window:Reload()
+		entries, selected = source.list(), nil
+		local list = {}
 
-		for i = 1, PER_PAGE do
-			local entry = entries[(page - 1) * PER_PAGE + i]
-			ready[i] = false
-			cells[i]:SetVisible(entry ~= nil)
-			cells[i].entry = entry
-
-			if entry then
-				cells[i]:SetTooltip(entry.title .. "\n" .. os.date("%Y-%m-%d %H:%M", entry.time))
-
-				paint_queue[#paint_queue + 1] = function()
-					if not IsValid(window) then return end
-
-					entry.read(function(data)
-						-- may have been downloaded meanwhile
-						paint_queue[#paint_queue + 1] = function()
-							if not IsValid(window) or cells[i].entry ~= entry or not data then return end
-							photos.LoadTexture(loader, data)
-							Paint(loader.material, (i - 1) % COLUMNS * THUMB_W, math.floor((i - 1) / COLUMNS) * THUMB_H, THUMB_W, THUMB_H)
-							ready[i] = true
-						end
-					end)
-				end
-			end
+		for i, entry in ipairs(entries) do
+			list[i] = {title = entry.title .. "\n" .. os.date("%Y-%m-%d %H:%M", entry.time), url = entry.url}
 		end
 
-		none:SetText(#entries == 0 and source.none or "")
+		grid:QueueJavascript(("show(%s, %q)"):format(#list > 0 and util.TableToJSON(list) or "[]", source.none))
 		Update()
-	end
-
-	function window:Reload()
-		entries = source.list()
-		ShowPage(1)
 	end
 
 	for _, tab in ipairs(sources) do
@@ -359,63 +381,53 @@ function photos.OpenShare()
 		button:SetIsToggle(true)
 	end
 
-	for i = 1, PER_PAGE do
-		local cell = vgui.Create("DButton", grid)
-		cell:SetText("")
-		cells[i] = cell
-
-		cell.DoClick = function(self)
-			selected = self.entry
-			Update()
-		end
-
-		cell.DoDoubleClick = function(self)
-			selected = self.entry
-			share:DoClick()
-		end
-
-		cell.Paint = function(self, w, h)
-			local chosen = selected and selected == self.entry
-			surface.SetDrawColor(chosen and Color(90, 170, 255) or self:IsHovered() and Color(130, 130, 130) or Color(50, 50, 54))
-			surface.DrawRect(0, 0, w, h)
-
-			if not ready[i] or not atlas_material then
-				draw.SimpleText(Phrase("ugc.loading", "Loading..."), "DermaDefault", w / 2, h / 2, color_white, TEXT_ALIGN_CENTER, TEXT_ALIGN_CENTER)
-
-				return
-			end
-
-			local x, y = (i - 1) % COLUMNS, math.floor((i - 1) / COLUMNS)
-			surface.SetDrawColor(255, 255, 255)
-			surface.SetMaterial(atlas_material)
-			surface.DrawTexturedRectUV(3, 3, w - 6, h - 6, x / COLUMNS, y / ROWS, (x + 1) / COLUMNS, (y + 1) / ROWS)
-		end
-	end
-
-	grid.PerformLayout = function(_, w, h)
-		local wide, tall = w / COLUMNS, h / ROWS
-
-		for i, cell in ipairs(cells) do
-			cell:SetPos((i - 1) % COLUMNS * wide + 2, math.floor((i - 1) / COLUMNS) * tall + 2)
-			cell:SetSize(wide - 4, tall - 4)
-		end
-	end
-
-	previous = Button(bottom, Phrase("paginate.previous", "Previous"), "icon16/arrow_left.png", LEFT, 100, function() ShowPage(page - 1) end)
-	next_page = Button(bottom, Phrase("paginate.next", "Next"), "icon16/arrow_right.png", LEFT, 100, function() ShowPage(page + 1) end)
 	share = Button(bottom, "Share And Present", "icon16/picture_go.png", RIGHT, 150, function() if selected then ShareEntry(selected) end end, "Uploads the photo to our server and puts it in front of you, everybody can see it")
 	send = Button(bottom, "Send To Friends", "icon16/user_go.png", RIGHT, 130, function() if selected then SendEntry(selected) end end, "Straight to your Steam friends on this server who also have photos_p2p on. Not uploaded.")
 
 	delete = Button(bottom, Phrase("GameUI_Delete", "Delete"), "icon16/bin.png", RIGHT, 80, function()
 		if not selected or not selected.shared then return end
-		photos.Delete(selected.shared.file)
-		window:Reload()
+		photos.AskDelete(selected.shared.file, function() if IsValid(window) then window:Reload() end end)
 	end, "From our server, and everywhere it is presented")
 
+	grid:AddFunction("photos", "choose", function(i)
+		selected = entries[i]
+		Update()
+	end)
+
+	grid:AddFunction("photos", "share", function() if selected then ShareEntry(selected) end end)
+
+	grid:AddFunction("photos", "menu", function()
+		if not selected then return end
+		local shared = selected.shared
+		local menu = DermaMenu()
+		menu:AddOption(share:GetText(), share.DoClick):SetIcon("icon16/picture_go.png")
+		if photos.IsP2PEnabled() then menu:AddOption(send:GetText(), send.DoClick):SetIcon("icon16/user_go.png") end
+
+		if shared then
+			menu:AddOption("Download", function() photos.Save(shared.file, shared.time) end):SetIcon("icon16/disk.png")
+			menu:AddOption("Copy Link", function() photos.CopyLink(shared.file) end):SetIcon("icon16/link.png")
+			menu:AddOption(delete:GetText(), delete.DoClick):SetIcon("icon16/bin.png")
+		end
+
+		menu:Open()
+	end)
+
+	grid:SetHTML(PAGE)
 	window:Reload()
 end
 
 concommand.Add("photos_share", photos.OpenShare, nil, "Choose a screenshot to share")
+
+local function AddSizes(menu, ent)
+	for i, size in ipairs(photos.SIZES) do
+		menu:AddOption(Phrase(size[3], size[1]), function()
+			Send(photos.RESIZE, function()
+				net.WriteEntity(ent)
+				net.WriteUInt(i, 2)
+			end)
+		end)
+	end
+end
 
 -- Looking at one
 local viewer
@@ -459,38 +471,14 @@ function photos.Open(ent)
 		if tooltip then button:SetTooltip(tooltip) end
 	end
 
-	Button(Phrase("GameUI_Save", "Save"), "icon16/disk.png", function()
-		photos.Fetch(name, function(data, why)
-			if not data then return Notify(why, BAD) end
-			local path = "photos/saved/" .. os.date("%Y-%m-%d_%H-%M-%S", time) .. "_" .. name:match("/(%x%x%x%x%x%x%x%x)") .. ".jpg"
-			file.Write(path, data)
-			Notify("Saved to garrysmod/data/" .. path)
-		end)
-	end)
-
-	Button(Phrase("GameUI_Workshop_CopyToClipboard", "Copy Link"), "icon16/link.png", function()
-		SetClipboardText(photos.URL .. name)
-		Notify("Link copied")
-	end)
-
-	Button("Author", "icon16/user.png", function()
-		gui.OpenURL("https://steamcommunity.com/profiles/[U:1:" .. photos.GetOwner(name) .. "]")
-	end, "Steam profile")
-
+	Button("Download", "icon16/disk.png", function() photos.Save(name, time) end)
+	Button(Phrase("GameUI_Workshop_CopyToClipboard", "Copy Link"), "icon16/link.png", function() photos.CopyLink(name) end)
+	Button("Author", "icon16/user.png", function() photos.OpenAuthor(name) end, "Steam profile")
 	if not photos.CanEdit(ent, LocalPlayer()) then return end
 
 	Button(Phrase("addons.size", "Size"), "icon16/arrow_out.png", function()
 		local menu = DermaMenu()
-
-		for i, size in ipairs(photos.SIZES) do
-			menu:AddOption(Phrase(size[3], size[1]), function()
-				Send(photos.RESIZE, function()
-					net.WriteEntity(ent)
-					net.WriteUInt(i, 2)
-				end)
-			end)
-		end
-
+		AddSizes(menu, ent)
 		menu:Open()
 	end)
 
@@ -500,20 +488,36 @@ function photos.Open(ent)
 	end, "Only this one here, the photo stays in Shared By Me")
 
 	Button(Phrase("GameUI_Delete", "Delete"), "icon16/bin.png", function()
-		Derma_Query("Delete this photo from the server?", "Delete Photo", Phrase("GameUI_Delete", "Delete"), function()
-			photos.Delete(name)
-			if IsValid(viewer) then viewer:Remove() end
-		end, Phrase("GameUI_Cancel", "Cancel"))
+		photos.AskDelete(name, function() if IsValid(viewer) then viewer:Remove() end end)
 	end, "From our server, and everywhere it is presented")
 end
 
-properties.Add("photos_open", {
-	MenuLabel = "Open Photo",
-	Order = 1,
-	MenuIcon = "icon16/picture.png",
-	Filter = function(_, ent) return IsValid(ent) and ent:GetClass() == "sent_photo" end,
-	Action = function(_, ent) photos.Open(ent) end
-})
+-- In the context menu
+local function IsPhoto(_, ent)
+	return IsValid(ent) and ent:GetClass() == "sent_photo"
+end
+
+local function CanEditPhoto(_, ent)
+	return IsPhoto(_, ent) and photos.CanEdit(ent, LocalPlayer())
+end
+
+for i, property in ipairs({
+	{"open", "Open Photo", "picture", IsPhoto, function(ent) photos.Open(ent) end},
+	{"save", "Download Photo", "disk", IsPhoto, function(ent) photos.Save(ent:GetFile(), ent:GetTime()) end},
+	{"link", "Copy Photo Link", "link", IsPhoto, function(ent) photos.CopyLink(ent:GetFile()) end},
+	{"author", "Photo Author", "user", IsPhoto, function(ent) photos.OpenAuthor(ent:GetFile()) end},
+	{"size", "Photo Size", "arrow_out", CanEditPhoto, function() end, function(_, option, ent) AddSizes(option:AddSubMenu(), ent) end},
+	{"delete", "Delete Photo From Server", "bin", CanEditPhoto, function(ent) photos.AskDelete(ent:GetFile()) end}
+}) do
+	properties.Add("photos_" .. property[1], {
+		MenuLabel = property[2],
+		Order = i,
+		MenuIcon = "icon16/" .. property[3] .. ".png",
+		Filter = property[4],
+		Action = function(_, ent) if IsValid(ent) then property[5](ent) end end,
+		MenuOpen = property[6]
+	})
+end
 
 net.Receive("photos", function()
 	local what = net.ReadUInt(3)
