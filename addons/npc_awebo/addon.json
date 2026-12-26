@@ -1,0 +1,11 @@
+{
+	"title" : "Awebo",
+	"type" : "entity",
+	"tags" : [ "fun", "roleplay" ],
+	"ignore" : [
+		"*.psd",
+		"*.vcproj",
+		"*.git*",
+		"*.bat"
+	]
+}
