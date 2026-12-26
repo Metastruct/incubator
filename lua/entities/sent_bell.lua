@@ -1,5 +1,4 @@
 -- TODO:
---  - Allow changing pitch
 --  - no bell models
 --  - allow changing sound
 --  - fix PlayFile LRU logic
@@ -27,7 +26,7 @@ ENT.PrintName = "Bell"
 ENT.Author = "Python1320"
 ENT.Information = "A bell"
 ENT.Category = "Fun + Games"
-ENT.Editable = false
+ENT.Editable = true
 ENT.Spawnable = true
 ENT.AdminOnly = true
 ENT.RenderGroup = RENDERGROUP_TRANSLUCENT
@@ -41,6 +40,17 @@ function ENT:SpawnFunction(ply, tr, ClassName)
 	ent:Activate()
 
 	return ent
+end
+
+function ENT:SetupDataTables()
+	self:NetworkVar("Float", 0, "BellPitch", {
+		KeyName = "bellpitch",
+		Edit = { type = "Float", title = "Pitch", order = 1, min = 0.25, max = 3 }
+	})
+
+	if SERVER then
+		self:SetBellPitch(1)
+	end
 end
 
 function ENT:Initialize()
@@ -101,6 +111,14 @@ if CLIENT then
 		return oldest and bells[oldest], oldest_time
 	end
 
+	-- every bell is a bit different
+	local function getrate(self)
+		local off = ((self:EntIndex() * 2777) % 100) / 100
+		off = off * 0.30 - 0.15
+
+		return (1 + off + math.Rand(-0.01, 0.01)) * math.Clamp(self:GetBellPitch(), 0.25, 3)
+	end
+
 	local function PlayLRUBell(self)
 		local bell = getoldest(self)
 
@@ -123,6 +141,7 @@ if CLIENT then
 				add(snd, self)
 				self.bellsnd = snd
 				snd:SetPos(self:GetPos())
+				snd:SetPlaybackRate(getrate(self))
 			end)
 
 			return
@@ -133,9 +152,7 @@ if CLIENT then
 		snd:SetPos(self:GetPos())
 		snd:SetTime(0)
 		snd:Play()
-		local off = ((self:EntIndex() * 2777) % 100) / 100
-		off = off * 0.30 - 0.15
-		snd:SetPlaybackRate(1 + off + math.Rand(-0.01, 0.01))
+		snd:SetPlaybackRate(getrate(self))
 		bell[3] = self
 
 		return bell
