@@ -2,7 +2,8 @@ AddCSLuaFile()
 
 -- Gamepads and steering wheels for Glide, through the joystick module (gmcl_joystick) which Wire and simfphys use too.
 --
--- Xbox pads work without setting anything up. Everything can be bound in joyconfig (category Glide), a wheel needs that.
+-- Xbox pads work without setting anything up. For wheels, pedals and other sticks there is glide_gamepad_setup, which
+-- also maps how far they are moved. Buttons can be bound in joyconfig (category Glide), sticks too.
 -- In aircraft the left stick is pitch and roll, the bumpers are the rudder and the triggers the throttle.
 
 local TAG = "glide_gamepad"
@@ -165,6 +166,20 @@ local deadzone = CreateClientConVar("glide_gamepad_deadzone", "0.15", true, fals
 local look = CreateClientConVar("glide_gamepad_look", "1", true, false, "How fast the right stick turns the camera", 0, 10)
 local invert = CreateClientConVar("glide_gamepad_invert_pitch", "0", true, false, "Left stick forward is nose up", 0, 1)
 
+local SETUP = "glide_gamepad.json"
+
+-- What can be mapped in the setup window: the numbers of both directions in AXES, and what to do for them
+local CONTROLS = {
+	{id = "steer", name = "Steering, Roll", negative = 1, positive = 2, first = "as far left as you want to use", second = "as far right as you want to use"},
+	{id = "accelerate", name = "Accelerate", positive = 5, second = "pressed as far as you want to use"},
+	{id = "brake", name = "Brake", positive = 6, second = "pressed as far as you want to use"},
+	{id = "lean", name = "Lean, Pitch", negative = 3, positive = 4, first = "as far forward as you want to use", second = "as far back as you want to use"},
+	{id = "yaw", name = "Rudder", negative = 7, positive = 8, first = "as far left as you want to use", second = "as far right as you want to use"}
+}
+
+-- By id: guid, name and axis of the device, the raw values where it rests and at both ends, and the deadzone
+local maps = util.JSONToTable(file.Read(SETUP, "DATA") or "") or {}
+
 local RATE = 1 / 33
 local KEEP_ALIVE = 0.2
 local pad -- the number of an Xbox pad
@@ -206,6 +221,48 @@ local function GetAxis(axis)
 	if not pad or not axis[3] then return 0 end
 
 	return math.max(WithDeadzone(GetPadAxis(axis[3])) * axis[4], 0)
+end
+
+-- Which device it is this time, nil when it isn't plugged in
+local function FindDevices()
+	for _, map in pairs(maps) do
+		map.device = nil
+
+		for i = 0, joystick.count() - 1 do
+			local guid = joystick.guid(i) == map.guid
+			if guid or not map.device and joystick.name(i) == map.name then map.device = i end
+			if guid then break end
+		end
+	end
+end
+
+local function GetMap(id)
+	local map = maps[id]
+
+	return map and map.device and map or nil
+end
+
+-- -1 to 1, or 0 to 1 when it has only one direction
+local function GetMapped(map)
+	local moved = joystick.axis(map.device, map.axis) - map.rest
+	local value = 0
+
+	if map.first and moved * (map.first - map.rest) > 0 then
+		value = -moved / (map.first - map.rest)
+	elseif moved * (map.second - map.rest) > 0 then
+		value = moved / (map.second - map.rest)
+	end
+
+	value = math.Clamp(value, -1, 1)
+	local dead = math.Clamp(map.dead or 0, 0, 0.9)
+
+	return math.max(math.abs(value) - dead, 0) / (1 - dead) * (value < 0 and -1 or 1)
+end
+
+local function RefreshAll()
+	for i = 0, joystick.count() - 1 do
+		joystick.refresh(i)
+	end
 end
 
 local function IsPressed(button)
@@ -258,6 +315,7 @@ local function ReleaseAll()
 end
 
 local next_update = 0
+local window
 
 local function Update()
 	local vehicle = Glide.currentVehicle
@@ -272,8 +330,8 @@ local function Update()
 
 	if next_update > time then return end
 	next_update = time + RATE
-	if gui.IsGameUIVisible() or not system.HasFocus() then return ReleaseAll() end
-	if pad then joystick.refresh(pad) end
+	if gui.IsGameUIVisible() or not system.HasFocus() or IsValid(window) then return ReleaseAll() end
+	RefreshAll()
 	local air = IsAircraft(vehicle)
 	local value = {}
 
@@ -281,10 +339,20 @@ local function Update()
 		value[i] = GetAxis(axis)
 	end
 
+	for _, control in ipairs(CONTROLS) do
+		local map = GetMap(control.id)
+
+		if map then
+			local mapped = GetMapped(map)
+			value[control.positive] = math.max(mapped, 0)
+			if control.negative then value[control.negative] = math.max(-mapped, 0) end
+		end
+	end
+
 	local yaw = value[8] - value[7]
 
 	-- the bumpers
-	if air and pad and yaw == 0 and not GetBind(AXES[7][1]) and not GetBind(AXES[8][1]) then
+	if air and pad and yaw == 0 and not GetMap("yaw") and not GetBind(AXES[7][1]) and not GetBind(AXES[8][1]) then
 		yaw = (joystick.button(pad, 5) > 0 and 1 or 0) - (joystick.button(pad, 4) > 0 and 1 or 0)
 	end
 
@@ -313,6 +381,14 @@ local function HasBinds()
 	return false
 end
 
+local function HasMaps()
+	for id in pairs(maps) do
+		if GetMap(id) then return true end
+	end
+
+	return false
+end
+
 local told
 
 local function Start(_, seat)
@@ -322,23 +398,249 @@ local function Start(_, seat)
 	local other = GetConVar("cm_support_disabled")
 	if other and not other:GetBool() then return end
 	FindPad()
-	if not pad and not HasBinds() then return end
-	hook.Add("Think", TAG, Update)
-	if told then return end
+	FindDevices()
+	local ready = pad or HasBinds() or HasMaps()
+	if ready then hook.Add("Think", TAG, Update) end
+	if told or not ready and joystick.count() == 0 then return end
 	told = true
-	notification.AddLegacy(pad and "Gamepad: left stick steers, triggers are gas and brake. More in joyconfig." or "Driving with your joyconfig binds", NOTIFY_HINT, 6)
+	if not ready then return notification.AddLegacy("To drive with your " .. joystick.name(0) .. " enter glide_gamepad_setup in the console", NOTIFY_HINT, 8) end
+	notification.AddLegacy(HasMaps() and "Driving with the controls from glide_gamepad_setup" or pad and "Gamepad: left stick steers, triggers are gas and brake. To change it: glide_gamepad_setup" or "Driving with your joyconfig binds", NOTIFY_HINT, 6)
 	local engine_joystick = GetConVar("joystick")
 	if engine_joystick and engine_joystick:GetBool() then notification.AddLegacy("If the gamepad also switches seats, enter joystick 0 in the console", NOTIFY_HINT, 8) end
 end
+
+local function Restart()
+	if not Glide or not IsValid(Glide.currentVehicle) then return end
+	ReleaseAll()
+	Start(Glide.currentVehicle, Glide.currentSeatIndex)
+end
+
+-- Setup
+
+local MIN_MOVE = 1500 -- of 65535, less is only noise
+
+local function SaveMaps()
+	local saved = {}
+
+	for id, map in pairs(maps) do
+		saved[id] = table.Copy(map)
+		saved[id].device = nil
+	end
+
+	file.Write(SETUP, util.TableToJSON(saved, true))
+end
+
+-- All axes of all devices
+local function ReadAll()
+	RefreshAll()
+	local values = {}
+
+	for device = 0, joystick.count() - 1 do
+		for axis = 0, joystick.count(device, 1) - 1 do
+			values[#values + 1] = {device = device, axis = axis, value = joystick.axis(device, axis)}
+		end
+	end
+
+	return values
+end
+
+local function FindMoved(before, after)
+	local best, most = nil, MIN_MOVE
+
+	for i, entry in ipairs(after) do
+		local moved = before[i] and math.abs(entry.value - before[i].value) or 0
+		if moved > most then best, most = i, moved end
+	end
+
+	return best
+end
+
+-- One question after the other, next is pressed while the control is held there
+local function AskRange(control, done)
+	local steps = {{"rest", "Let go of it. A wheel or stick should be in the middle, a pedal not pressed."}}
+	if control.first then steps[#steps + 1] = {"first", "Now hold it " .. control.first .. "."} end
+	steps[#steps + 1] = {"second", "Now hold it " .. control.second .. "."}
+	local step, found, rest, map = 1, nil, nil, {}
+	local frame = vgui.Create("DFrame", window)
+	frame:SetTitle(control.name)
+	frame:SetSize(420, 130)
+	frame:Center()
+	frame:MakePopup()
+	frame:DoModal()
+	local text = vgui.Create("DLabel", frame)
+	text:Dock(FILL)
+	text:DockMargin(8, 0, 8, 0)
+	text:SetWrap(true)
+	text:SetText(steps[1][2])
+	local button = vgui.Create("DButton", frame)
+	button:Dock(BOTTOM)
+	button:SetTall(26)
+	button:SetText("Next")
+
+	button.DoClick = function()
+		local values, key = ReadAll(), steps[step][1]
+
+		if key == "rest" then
+			rest = values
+		else
+			-- which one it is shows with the first movement
+			local index = found or FindMoved(rest, values)
+			local value = index and values[index] and values[index].value
+
+			if not value or math.abs(value - rest[index].value) < MIN_MOVE then
+				return text:SetText("That didn't move. " .. steps[step][2])
+			end
+
+			if map.first and (value - rest[index].value) * (map.first - rest[index].value) > 0 then
+				return text:SetText("That is the same direction as before. " .. steps[step][2])
+			end
+
+			found, map[key] = index, value
+		end
+
+		step = step + 1
+		if steps[step] then return text:SetText(steps[step][2]) end
+		local entry = rest[found]
+		map.device, map.axis, map.rest = entry.device, entry.axis, entry.value
+		map.guid, map.name, map.dead = joystick.guid(entry.device), joystick.name(entry.device), 0.03
+		frame:Remove()
+		done(map)
+	end
+end
+
+local function AddRow(control)
+	local row = vgui.Create("DPanel", window)
+	row:Dock(TOP)
+	row:DockMargin(0, 0, 0, 4)
+	row:DockPadding(6, 4, 6, 4)
+	row:SetTall(32)
+	local name = vgui.Create("DLabel", row)
+	name:Dock(LEFT)
+	name:SetWide(100)
+	name:SetDark(true)
+	name:SetText(control.name)
+	local clear = vgui.Create("DButton", row)
+	clear:Dock(RIGHT)
+	clear:SetWide(60)
+	clear:SetText("Clear")
+	clear:SetTooltip("Back to joyconfig or the Xbox layout")
+	local set = vgui.Create("DButton", row)
+	set:Dock(RIGHT)
+	set:DockMargin(4, 0, 4, 0)
+	set:SetWide(60)
+	set:SetText("Set")
+	local dead = vgui.Create("DNumberWang", row)
+	dead:Dock(RIGHT)
+	dead:SetWide(48)
+	dead:SetMinMax(0, 90)
+	dead:SetTooltip("Deadzone in percent")
+	local bar = vgui.Create("Panel", row)
+	bar:Dock(FILL)
+	bar:DockMargin(4, 0, 8, 0)
+
+	local function Update()
+		local map = maps[control.id]
+		clear:SetEnabled(map ~= nil)
+		dead:SetEnabled(map ~= nil)
+		dead:SetValue(map and math.Round(map.dead * 100) or 0)
+	end
+
+	dead.OnValueChanged = function(_, value)
+		local map = maps[control.id]
+		value = math.Clamp((tonumber(value) or 0) / 100, 0, 0.9)
+		if not map or map.dead == value then return end
+		map.dead = value
+		SaveMaps()
+	end
+
+	set.DoClick = function()
+		AskRange(control, function(map)
+			maps[control.id] = map
+			SaveMaps()
+			Update()
+		end)
+	end
+
+	clear.DoClick = function()
+		maps[control.id] = nil
+		SaveMaps()
+		Update()
+	end
+
+	-- what arrives at the vehicle
+	bar.Paint = function(_, w, h)
+		surface.SetDrawColor(50, 50, 55)
+		surface.DrawRect(0, 0, w, h)
+		local map = GetMap(control.id)
+
+		if not map then
+			local text = maps[control.id] and maps[control.id].name .. " is not plugged in" or "Not set"
+
+			return draw.SimpleText(text, "DermaDefault", w / 2, h / 2, Color(170, 170, 175), TEXT_ALIGN_CENTER, TEXT_ALIGN_CENTER)
+		end
+
+		local value = GetMapped(map)
+		surface.SetDrawColor(90, 170, 255)
+
+		if control.negative then
+			surface.DrawRect(w / 2 + math.min(value, 0) * w / 2, 0, math.abs(value) * w / 2, h)
+			surface.SetDrawColor(200, 200, 205)
+			surface.DrawRect(w / 2, 0, 1, h)
+		else
+			surface.DrawRect(0, 0, value * w, h)
+		end
+
+		draw.SimpleText(math.Round(value * 100) .. "%", "DermaDefault", w / 2, h / 2, color_white, TEXT_ALIGN_CENTER, TEXT_ALIGN_CENTER)
+	end
+
+	Update()
+end
+
+local function OpenSetup()
+	if not joystick or not joystick.count then
+		return Derma_Message("This needs the joystick module: gmcl_joystick in garrysmod/lua/bin", "Glide Gamepad", "OK")
+	end
+
+	if joystick.count() == 0 then return Derma_Message("No gamepad or wheel found. Plug it in and join again.", "Glide Gamepad", "OK") end
+	if IsValid(window) then window:Remove() end
+	FindDevices()
+	window = vgui.Create("DFrame")
+	window:SetTitle("Glide Gamepad And Wheel")
+	window:SetIcon("icon16/controller.png")
+	window:SetSize(560, 74 + #CONTROLS * 36)
+	window:Center()
+	window:MakePopup()
+	window.Think = function(self)
+		DFrame.Think(self)
+		RefreshAll()
+	end
+	window.OnRemove = function() timer.Simple(0, Restart) end
+	local help = vgui.Create("DLabel", window)
+	help:Dock(BOTTOM)
+	help:SetText("Set asks how far you want to move it, that becomes 100%. Buttons are in joyconfig.")
+
+	for _, control in ipairs(CONTROLS) do
+		AddRow(control)
+	end
+end
+
+concommand.Add("glide_gamepad_setup", OpenSetup, nil, "Choose the wheel, pedals or sticks for Glide and how far they move")
+
+hook.Add("PopulateToolMenu", TAG, function()
+	spawnmenu.AddToolMenuOption("Utilities", "User", TAG, "Glide Gamepad", "", "", function(panel)
+		panel:CheckBox("Drive With A Gamepad Or Wheel", "glide_gamepad")
+		panel:Button("Set Up Wheel, Pedals And Sticks", "glide_gamepad_setup")
+		panel:Button("Bind Buttons", "joyconfig")
+		panel:NumSlider("Deadzone", "glide_gamepad_deadzone", 0, 0.9, 2)
+		panel:ControlHelp("For the Xbox layout. The setup has its own ones.")
+		panel:NumSlider("Camera Speed", "glide_gamepad_look", 0, 10, 1)
+		panel:CheckBox("Stick Forward Is Nose Up", "glide_gamepad_invert_pitch")
+	end)
+end)
 
 hook.Add("Glide_OnLocalEnterVehicle", TAG, Start)
 hook.Add("Glide_OnLocalExitVehicle", TAG, Stop)
 
 cvars.AddChangeCallback("glide_gamepad", function()
-	timer.Simple(0, function()
-		if Glide and IsValid(Glide.currentVehicle) then
-			ReleaseAll()
-			Start(Glide.currentVehicle, Glide.currentSeatIndex)
-		end
-	end)
+	timer.Simple(0, Restart)
 end, TAG)
