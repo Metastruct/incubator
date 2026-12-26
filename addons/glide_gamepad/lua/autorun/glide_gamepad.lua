@@ -165,6 +165,7 @@ end
 
 local enabled = CreateClientConVar("glide_gamepad", "1", true, false, "Drive vehicles with a gamepad, needs the joystick module", 0, 1)
 local deadzone = CreateClientConVar("glide_gamepad_deadzone", "0.15", true, false, "How far the sticks move before they do something", 0, 0.9)
+local sensitivity = CreateClientConVar("glide_gamepad_sensitivity", "1", true, false, "How quickly the left stick steers, lower is finer near the middle. All the way is always full", 0.2, 3)
 local look = CreateClientConVar("glide_gamepad_look", "1", true, false, "How fast the right stick turns the camera", 0, 10)
 local follow = CreateClientConVar("glide_gamepad_follow", "1", true, false, "Outside of Glide the camera turns to where you drive when the right stick isn't used", 0, 1)
 local invert = CreateClientConVar("glide_gamepad_invert_pitch", "0", true, false, "Left stick forward is nose up", 0, 1)
@@ -334,6 +335,13 @@ local function ReadControls()
 			value[control.positive] = math.max(mapped, 0)
 			if control.negative then value[control.negative] = math.max(-mapped, 0) end
 		end
+	end
+
+	-- steering and lean, a curve so that all the way stays full
+	local curve = 1 / math.Clamp(sensitivity:GetFloat(), 0.2, 3)
+
+	for i = 1, 4 do
+		value[i] = value[i] ^ curve
 	end
 
 	return value
@@ -839,6 +847,8 @@ hook.Add("PopulateToolMenu", TAG, function()
 		panel:Button("Bind Buttons", "joyconfig")
 		panel:NumSlider("Deadzone", "glide_gamepad_deadzone", 0, 0.9, 2)
 		panel:ControlHelp("For the Xbox layout. The setup has its own ones.")
+		panel:NumSlider("Left Stick Sensitivity", "glide_gamepad_sensitivity", 0.2, 3, 2)
+		panel:ControlHelp("Lower is finer near the middle. All the way is always full steering.")
 		panel:NumSlider("Camera Speed", "glide_gamepad_look", 0, 10, 1)
 		panel:CheckBox("Camera Follows Where You Drive", "glide_gamepad_follow")
 		panel:ControlHelp("Outside of Glide, which has its own camera settings.")
