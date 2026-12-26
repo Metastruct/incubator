@@ -193,6 +193,7 @@ local sensitivity = CreateClientConVar("glide_gamepad_sensitivity", "1", true, f
 CreateClientConVar("glide_gamepad_turn_speed", "1", true, true, "How fast the wheels of Glide cars and bikes follow the stick", 0.2, 3)
 local look = CreateClientConVar("glide_gamepad_look", "1", true, false, "How fast the right stick turns the camera", 0, 10)
 local follow = CreateClientConVar("glide_gamepad_follow", "1", true, false, "Outside of Glide the camera turns to where you drive when the right stick isn't used", 0, 1)
+local face_forward = CreateClientConVar("glide_gamepad_face_forward", "1", true, false, "In first person the camera faces forward, the right stick looks to the sides while it's held", 0, 1)
 local invert = CreateClientConVar("glide_gamepad_invert_pitch", "0", true, false, "Left stick forward is nose up", 0, 1)
 
 local SETUP = "glide_gamepad.json"
@@ -375,15 +376,68 @@ end
 local next_update = 0
 local window
 
+local SIDE_LOOK = 100 -- degrees with the stick all the way
+local UP_LOOK = 40
+local SIDE_LOOK_RATE = 8
+local FOLLOW_AFTER = 1.5 -- seconds after looking around with the mouse
+
+local ahead -- where the camera looks in first person, relative to the vehicle
+local using_pad = false
+
+-- from 0 to 1, how much of the way to go this frame
+local function GetSideLookAmount(passed)
+	return 1 - math.exp(-SIDE_LOOK_RATE * passed)
+end
+
+-- First person in Glide, returns false when the camera is free
+local function FaceForward(vehicle, x, y)
+	local camera = Glide.Camera
+
+	if not face_forward:GetBool() or not camera.isActive or not camera.isInFirstPerson or camera.mode == Glide.CAMERA_TYPE.TURRET then
+		ahead = nil
+
+		return false
+	end
+
+	if x ~= 0 or y ~= 0 then
+		using_pad = true
+	elseif camera.lastMouseMoveTime + FOLLOW_AFTER > RealTime() then
+		using_pad = false
+	end
+
+	if not using_pad then
+		ahead = nil
+
+		return false
+	end
+
+	local fixed = camera:IsFixed() -- then its angles are relative already
+	ahead = ahead or fixed and Angle(camera.angles) or vehicle:WorldToLocalAngles(camera.angles)
+	if Glide.Config.cameraInvertX then x = -x end
+	if Glide.Config.cameraInvertY then y = -y end
+	local amount = GetSideLookAmount(RealFrameTime())
+	ahead.p = Lerp(amount, math.NormalizeAngle(ahead.p), y * UP_LOOK)
+	ahead.y = Lerp(amount, math.NormalizeAngle(ahead.y), -x * SIDE_LOOK)
+	ahead.r = 0
+	camera.angles = fixed and Angle(ahead) or vehicle:LocalToWorldAngles(ahead)
+	camera.centerStrength = 0
+
+	return true
+end
+
 local function Update()
 	local vehicle = Glide.currentVehicle
 	if not IsValid(vehicle) or Glide.currentSeatIndex ~= 1 then return end
 	local time = RealTime()
 
-	if pad and look:GetFloat() > 0 and not gui.IsGameUIVisible() then
-		local x, y = WithDeadzone(GetPadAxis(3)), WithDeadzone(GetPadAxis(4))
-		local speed = look:GetFloat() * 3000 * RealFrameTime() -- like a mouse
-		if x ~= 0 or y ~= 0 then Glide.Camera:InputMouseApply(nil, x * speed, y * speed) end
+	if not gui.IsGameUIVisible() then
+		local x, y = 0, 0
+		if pad and look:GetFloat() > 0 then x, y = WithDeadzone(GetPadAxis(3)), WithDeadzone(GetPadAxis(4)) end
+
+		if not FaceForward(vehicle, x, y) and (x ~= 0 or y ~= 0) then
+			local speed = look:GetFloat() * 3000 * RealFrameTime() -- like a mouse
+			Glide.Camera:InputMouseApply(nil, x * speed, y * speed)
+		end
 	end
 
 	if next_update > time then return end
@@ -397,6 +451,8 @@ local function Update()
 	if air and pad and yaw == 0 and not GetMap("yaw") and not GetBind(AXES[7][1]) and not GetBind(AXES[8][1]) then
 		yaw = (joystick.button(pad, 5) > 0 and 1 or 0) - (joystick.button(pad, 4) > 0 and 1 or 0)
 	end
+
+	if value[1] + value[2] + value[5] + value[6] > 0 and Glide.Camera.lastMouseMoveTime + FOLLOW_AFTER < time then using_pad = true end
 
 	local y = value[3] - value[4]
 	SendAxes(value[2] - value[1], invert:GetBool() and -y or y, yaw, value[5], value[6])
@@ -413,6 +469,7 @@ local function Stop()
 	hook.Remove("Think", TAG)
 	table.Empty(down)
 	last = {0, 0, 0, 0, 0}
+	ahead, using_pad = nil, false
 end
 
 local function HasBinds()
@@ -499,7 +556,6 @@ local MAX_MOVE = 400 -- full gas
 local KEY_THRESHOLD = 0.4
 local LOOK_SPEED = 150 -- degrees per second
 local AHEAD = 90 -- yaw straight ahead, view angles in a vehicle are relative to it
-local FOLLOW_AFTER = 1.5 -- seconds after looking around
 local FOLLOW_MIN_SPEED = 100
 local FOLLOW_MAX = 45 -- degrees from straight ahead, for drifting
 local FOLLOW_FAST = 800 -- speed at which it turns the fastest
@@ -578,7 +634,18 @@ local function DriveSeat(cmd)
 	if move ~= 0 or side ~= 0 then drove = time end
 	if cmd:GetMouseX() ~= 0 or cmd:GetMouseY() ~= 0 then looked = time end
 
-	if look_x ~= 0 or look_y ~= 0 then
+	local looking = look_x ~= 0 or look_y ~= 0
+
+	if seat_analog and face_forward:GetBool() and not seat:GetThirdPersonMode() then
+		if looking then drove = time end
+		-- the mouse was used last
+		if not looking and (drove <= looked or looked + FOLLOW_AFTER > time) then return end
+		local angles = cmd:GetViewAngles()
+		local amount = GetSideLookAmount(passed)
+		angles.y = math.NormalizeAngle(angles.y + math.AngleDifference(AHEAD - look_x * SIDE_LOOK, angles.y) * amount)
+		angles.p = Lerp(amount, angles.p, look_y * UP_LOOK)
+		cmd:SetViewAngles(angles)
+	elseif looking then
 		looked = time
 		local angles = cmd:GetViewAngles()
 		local speed = look:GetFloat() * LOOK_SPEED * passed
@@ -877,6 +944,8 @@ hook.Add("PopulateToolMenu", TAG, function()
 		panel:NumSlider("Wheel Turn Speed", "glide_gamepad_turn_speed", 0.2, 3, 2)
 		panel:ControlHelp("How fast the wheels follow the stick, for Glide cars and bikes.")
 		panel:NumSlider("Camera Speed", "glide_gamepad_look", 0, 10, 1)
+		panel:CheckBox("Face Forward In First Person", "glide_gamepad_face_forward")
+		panel:ControlHelp("The right stick looks to the sides while you hold it. The mouse still looks around freely.")
 		panel:CheckBox("Camera Follows Where You Drive", "glide_gamepad_follow")
 		panel:ControlHelp("Outside of Glide, which has its own camera settings.")
 		panel:CheckBox("Stick Forward Is Nose Up", "glide_gamepad_invert_pitch")
