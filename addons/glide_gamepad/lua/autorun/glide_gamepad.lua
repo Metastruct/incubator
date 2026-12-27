@@ -196,6 +196,9 @@ local follow = CreateClientConVar("glide_gamepad_follow", "1", true, false, "Out
 local face_forward = CreateClientConVar("glide_gamepad_face_forward", "1", true, false, "In first person the camera faces forward, the right stick looks to the sides while it's held", 0, 1)
 local invert = CreateClientConVar("glide_gamepad_invert_pitch", "0", true, false, "Left stick forward is nose up", 0, 1)
 
+local vibration = CreateClientConVar("glide_gamepad_vibration", "1", true, false, "The gamepad vibrates in Glide vehicles", 0, 1)
+local vibration_strength = CreateClientConVar("glide_gamepad_vibration_strength", "1", true, false, "How strongly the gamepad vibrates", 0, 2)
+
 local SETUP = "glide_gamepad.json"
 
 -- What can be mapped in the setup window: the numbers of both directions in AXES, and what to do for them
@@ -425,6 +428,117 @@ local function FaceForward(vehicle, x, y)
 	return true
 end
 
+-- Vibration, through the browser of the game because the joystick module can't do it.
+-- The browser only sees a gamepad after a button was pressed on it.
+
+local BROWSER = [[<script>
+function vibrate(strong, weak) {
+	var pads = navigator.getGamepads ? navigator.getGamepads() : [];
+	for (var i = 0; i < pads.length; i++) {
+		var motors = pads[i] && pads[i].vibrationActuator;
+		if (!motors) continue;
+		// stops by itself when the game hangs
+		var done = strong + weak > 0 ? motors.playEffect("dual-rumble", {duration: 400, strongMagnitude: strong, weakMagnitude: weak}) : motors.reset();
+		if (done) done.catch(function() {});
+	}
+}
+</script>]]
+
+local VIBRATION_RATE = 0.1
+local VIBRATION_KEEP = 0.25 -- sent again before it stops by itself
+local CRASH_MIN, CRASH_FULL = 100, 700 -- how much the speed changes at once, in units per second
+local CRASH_FADE = 3 -- per second
+local SHIFT = 0.35
+
+-- Only real slides, it would vibrate all the time otherwise
+local SIDE_SLIP_MIN = 0.4
+local FORWARD_SLIP_MIN = 0.4
+
+local browser
+local next_vibration, last_vibration, last_strong, last_weak = 0, 0, 0, 0
+local bump, last_velocity, last_health, last_gear = 0
+
+local function SendVibration(strong, weak)
+	if not IsValid(browser) then return end
+	local scale = vibration_strength:GetFloat()
+	strong, weak = math.Round(math.Clamp(strong * scale, 0, 1), 2), math.Round(math.Clamp(weak * scale, 0, 1), 2)
+	local time = RealTime()
+	local on = strong + weak > 0
+	if strong == last_strong and weak == last_weak and not (on and last_vibration + VIBRATION_KEEP < time) then return end
+	last_strong, last_weak, last_vibration = strong, weak, time
+	browser:QueueJavascript(("vibrate(%.2f, %.2f)"):format(strong, weak))
+end
+
+local function StartVibration()
+	bump, last_velocity, last_health, last_gear = 0, nil, nil, nil
+	if IsValid(browser) then return end
+	browser = vgui.Create("DHTML")
+	browser:SetSize(1, 1)
+	browser:SetMouseInputEnabled(false)
+	browser:SetKeyboardInputEnabled(false)
+	browser:SetHTML(BROWSER)
+	last_strong, last_weak = 0, 0
+end
+
+local function StopVibration()
+	timer.Remove(TAG .. "_vibration")
+	if not IsValid(browser) then return end
+	SendVibration(0, 0)
+	browser:Remove()
+end
+
+local function Vibrate(vehicle, time)
+	if not pad or not vibration:GetBool() then return StopVibration() end
+	if not IsValid(browser) then StartVibration() end
+
+	-- crashes, landings and bumps
+	local velocity = vehicle:GetVelocity()
+	local hit = last_velocity and velocity:Distance(last_velocity) or 0
+	last_velocity = velocity
+	bump = math.max(bump - CRASH_FADE * RATE, 0)
+	if hit > CRASH_MIN then bump = math.max(bump, math.Remap(math.min(hit, CRASH_FULL), CRASH_MIN, CRASH_FULL, 0.25, 1)) end
+
+	local health = vehicle:GetChassisHealth()
+	if last_health and health < last_health then bump = math.max(bump, math.Clamp((last_health - health) / 200, 0.3, 1)) end
+	last_health = health
+
+	if vehicle.GetGear then
+		local gear = vehicle:GetGear()
+		if last_gear and gear ~= last_gear then bump = math.max(bump, SHIFT) end
+		last_gear = gear
+	end
+
+	if next_vibration > time then return end
+	next_vibration = time + VIBRATION_RATE
+	local slip = 0
+
+	for _, wheel in ipairs(vehicle.wheels or {}) do
+		if IsValid(wheel) and wheel.GetContactSurface and wheel:GetContactSurface() > 0 then
+			slip = math.max(slip, math.abs(wheel:GetSideSlip()) - SIDE_SLIP_MIN, math.abs(wheel:GetForwardSlip()) * 0.04 - FORWARD_SLIP_MIN)
+		end
+	end
+
+	slip = math.min(slip, 0.5)
+	SendVibration(math.max(bump, slip * 0.5), math.max(bump * 0.7, slip))
+end
+
+-- Also works without a vehicle
+local function TestVibration()
+	if IsValid(Glide and Glide.currentVehicle) then return notification.AddLegacy("Get out of the vehicle to test the vibration", NOTIFY_HINT, 4) end
+	StartVibration()
+	notification.AddLegacy("Press a button on the gamepad, it should vibrate every second", NOTIFY_HINT, 6)
+	local time = 0
+
+	timer.Create(TAG .. "_vibration", 0.1, 80, function()
+		time = time + 1
+		local on = time % 10 < 5
+		SendVibration(on and 0.6 or 0, on and 0.6 or 0)
+		if time >= 80 then StopVibration() end
+	end)
+end
+
+concommand.Add("glide_gamepad_vibration_test", TestVibration, nil, "Vibrates the gamepad for a few seconds")
+
 local function Update()
 	local vehicle = Glide.currentVehicle
 	if not IsValid(vehicle) or Glide.currentSeatIndex ~= 1 then return end
@@ -442,7 +556,14 @@ local function Update()
 
 	if next_update > time then return end
 	next_update = time + RATE
-	if gui.IsGameUIVisible() or not system.HasFocus() or IsValid(window) then return ReleaseAll() end
+
+	if gui.IsGameUIVisible() or not system.HasFocus() or IsValid(window) then
+		SendVibration(0, 0)
+
+		return ReleaseAll()
+	end
+
+	Vibrate(vehicle, time)
 	local air = IsAircraft(vehicle)
 	local value = ReadControls()
 	local yaw = value[8] - value[7]
@@ -467,6 +588,7 @@ end
 
 local function Stop()
 	hook.Remove("Think", TAG)
+	StopVibration()
 	table.Empty(down)
 	last = {0, 0, 0, 0, 0}
 	ahead, using_pad = nil, false
@@ -949,6 +1071,10 @@ hook.Add("PopulateToolMenu", TAG, function()
 		panel:CheckBox("Camera Follows Where You Drive", "glide_gamepad_follow")
 		panel:ControlHelp("Outside of Glide, which has its own camera settings.")
 		panel:CheckBox("Stick Forward Is Nose Up", "glide_gamepad_invert_pitch")
+		panel:CheckBox("Vibration", "glide_gamepad_vibration")
+		panel:NumSlider("Vibration Strength", "glide_gamepad_vibration_strength", 0, 2, 2)
+		panel:ControlHelp("For Xbox pads, and others which Steam turns into one. Only in Glide vehicles.")
+		panel:Button("Test Vibration", "glide_gamepad_vibration_test")
 
 		panel:Help("How To Set It Up"):SetFont("DermaDefaultBold")
 		panel:Help(joystick and joystick.count and "You already have the joystick module, so you can skip this part." or "This needs the joystick module, which your game doesn't have yet.")
